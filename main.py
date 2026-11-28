@@ -1430,6 +1430,16 @@ class CreateEventRequest(BaseModel):
 class CancelEventRequest(BaseModel):
     cancel_reason: str
 
+class PostEventMessageRequest(BaseModel):
+    content: str
+
+class CompleteEventRequest(BaseModel):
+    attendee_ids_present: Optional[List[str]] = []
+
+class RateEventRequest(BaseModel):
+    rating: int
+    review_text: Optional[str] = None
+
 @app.post("/api/events", status_code=201)
 async def api_create_event(req: CreateEventRequest, user_id: str = Depends(get_current_user_id)):
     from agent.events import create_event
@@ -1517,6 +1527,42 @@ async def api_leave_event(event_id: str, user_id: str = Depends(get_current_user
 async def api_cancel_event(event_id: str, req: CancelEventRequest, user_id: str = Depends(get_current_user_id)):
     from agent.events import cancel_event
     return cancel_event(event_id=event_id, host_id=user_id, cancel_reason=req.cancel_reason)
+
+@app.get("/api/events/{event_id}/messages")
+async def api_get_event_messages(
+    event_id: str,
+    after_id: Optional[str] = None,
+    user_id: str = Depends(get_current_user_id)
+):
+    from agent.events import get_event_messages
+    return get_event_messages(event_id=event_id, user_id=user_id, after_id=after_id)
+
+@app.post("/api/events/{event_id}/messages", status_code=201)
+async def api_post_event_message(
+    event_id: str,
+    req: PostEventMessageRequest,
+    user_id: str = Depends(get_current_user_id)
+):
+    from agent.events import post_event_message
+    return post_event_message(event_id=event_id, user_id=user_id, content=req.content)
+
+@app.post("/api/events/{event_id}/complete")
+async def api_complete_event(
+    event_id: str,
+    req: CompleteEventRequest,
+    user_id: str = Depends(get_current_user_id)
+):
+    from agent.events import complete_event
+    return complete_event(event_id=event_id, host_id=user_id, attendee_ids_present=req.attendee_ids_present or [])
+
+@app.post("/api/events/{event_id}/rate", status_code=201)
+async def api_rate_event(
+    event_id: str,
+    req: RateEventRequest,
+    user_id: str = Depends(get_current_user_id)
+):
+    from agent.events import rate_event
+    return rate_event(event_id=event_id, user_id=user_id, rating=req.rating, review_text=req.review_text)
 
 
 if __name__ == "__main__":

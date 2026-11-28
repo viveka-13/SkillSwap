@@ -8,6 +8,7 @@ Credit handling summary:
 """
 
 import os
+import json
 import uuid
 import logging
 from datetime import datetime, timezone, timedelta
@@ -273,6 +274,138 @@ def create_event(host_id: str, data: dict) -> dict:
     }
 
 
+def auto_abandon_stale_events():
+    """
+    Auto-abandon fallback (lazy, no scheduler):
+    When an event or "My events" is read and an open/full event started
+    more than 48 hours ago without completion, treat it as abandoned:
+    refund every attendee's held credits, set status 'cancelled' with
+    cancel_reason 'host did not confirm completion', and record it for fraud.
+    Safe against race conditions and concurrent calls (BEGIN IMMEDIATE).
+    """
+    try:
+        now_utc = datetime.now(timezone.utc)
+        candidate_rows = fetch_query("""
+            SELECT id, host_id, title, starts_at
+            FROM Events
+            WHERE status IN ('open', 'full')
+        """)
+        stale_events = []
+        for r in candidate_rows:
+            try:
+                ev_dt = parse_iso_datetime(r["starts_at"])
+                if (now_utc - ev_dt).total_seconds() > 48 * 3600:
+                    stale_events.append(r)
+            except Exception:
+                pass
+    except Exception as e:
+        logger.warning(f"Error checking stale events: {e}")
+        return
+
+    for ev in stale_events:
+        event_id = ev["id"]
+        host_id = ev["host_id"]
+        conn = _get_conn()
+        conn.isolation_level = None
+        abandoned = False
+        refunded_uids = []
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            c = conn.cursor()
+            c.execute("SELECT status FROM Events WHERE id = ?", (event_id,))
+            cur_st = c.fetchone()
+            if not cur_st or cur_st[0] not in ('open', 'full'):
+                conn.execute("ROLLBACK")
+                continue
+
+            # Refund all confirmed participants who have credits held
+            c.execute("SELECT user_id, credits_held FROM EventParticipants WHERE event_id = ? AND status = 'confirmed'", (event_id,))
+            participants = c.fetchall()
+            for u_id, held in participants:
+                if held and held > 0:
+                    c.execute("UPDATE Users SET wallet_balance = wallet_balance + ? WHERE id = ?", (held, u_id))
+                refunded_uids.append(u_id)
+
+            # Cancel all participants
+            c.execute("""
+                UPDATE EventParticipants
+                SET status = 'cancelled', credits_held = 0, waitlist_position = NULL
+                WHERE event_id = ? AND status IN ('confirmed', 'waitlisted')
+            """, (event_id,))
+
+            # Mark event cancelled
+            c.execute("""
+                UPDATE Events
+                SET status = 'cancelled', cancel_reason = 'host did not confirm completion'
+                WHERE id = ?", (event_id,))
+            conn.execute("COMMIT")
+            abandoned = True
+        except Exception as e:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            logger.error(f"Error auto-abandoning event {event_id}: {e}")
+        finally:
+            conn.close()
+
+        if abandoned:
+            # Fraud audit integration (watch only, never auto-restrict)
+            try:
+                from agent.fraud import record_host_abandonment
+                record_host_abandonment(host_id, event_id)
+            except Exception as e:
+                logger.warning(f"Fraud record_host_abandonment failed: {e}")
+
+            # Notify attendees
+            for uid in refunded_uids:
+                try:
+                    send_event_notification(
+                        uid,
+                        f"Event '{ev['title']}' was cancelled because the host did not confirm completion within 48 hours. Any held credits were refunded."
+                    )
+                except Exception:
+                    pass
+
+
+def check_and_send_event_reminders(user_id: str):
+    """
+    Lightweight reminder check:
+    When an attendee loads their events/dashboard and an event they are confirmed for
+    starts within 24 hours and reminder_sent = 0, create one in-app notification
+    (and push if available) and set reminder_sent = 1.
+    """
+    if not user_id:
+        return
+    try:
+        now_utc = datetime.now(timezone.utc)
+        soon_limit = now_utc + timedelta(hours=24)
+
+        rows = fetch_query("""
+            SELECT p.id as part_id, e.id as event_id, e.title, e.starts_at
+            FROM EventParticipants p
+            JOIN Events e ON p.event_id = e.id
+            WHERE p.user_id = ?
+              AND p.status = 'confirmed'
+              AND (p.reminder_sent = 0 OR p.reminder_sent IS NULL)
+              AND e.status IN ('open', 'full')
+        """, (user_id,))
+
+        for row in rows:
+            try:
+                ev_dt = parse_iso_datetime(row["starts_at"])
+                if now_utc <= ev_dt <= soon_limit:
+                    run_query("UPDATE EventParticipants SET reminder_sent = 1 WHERE id = ?", (row["part_id"],))
+                    send_event_notification(
+                        user_id,
+                        f"⏰ Reminder: '{row['title']}' starts in less than 24 hours!"
+                    )
+            except Exception as e:
+                logger.warning(f"Error sending reminder for event {row.get('event_id')}: {e}")
+    except Exception as e:
+        logger.warning(f"Error checking reminders for user {user_id}: {e}")
+
+
 def get_events(
     user_id: str,
     city: Optional[str] = None,
@@ -291,6 +424,9 @@ def get_events(
     GET /api/events
     Returns list of upcoming open/full events matching filters. Privacy rule: venue_address excluded.
     """
+    auto_abandon_stale_events()
+    check_and_send_event_reminders(user_id)
+
     user = get_user_profile(user_id)
     user_lat = user.get("lat") if user else None
     user_lon = user.get("lon") if user else None
@@ -468,10 +604,10 @@ def get_recommended_events(user_id: str, limit: int = 10) -> List[Dict[str, Any]
         # Formulate reason
         if matched_skill:
             reason = f"Matches a skill you want to learn: {matched_skill.title()}"
-        elif dist is not None:
+        elif dist is not None and dist <= 50:
             reason = f"Upcoming event near you (📍 {dist} km away)"
         else:
-            reason = "Popular upcoming skill session"
+            reason = "Upcoming event"
 
         ev_copy = dict(ev)
         ev_copy["reason"] = reason
@@ -492,6 +628,9 @@ def get_event_detail(event_id: str, user_id: str) -> Dict[str, Any]:
     GET /api/events/{id}
     Returns full details. Privacy rule: venue_address only for host and confirmed/attended attendees.
     """
+    auto_abandon_stale_events()
+    check_and_send_event_reminders(user_id)
+
     rows = fetch_query("""
         SELECT e.*, u.name as host_name, u.trust_score as host_trust_score, u.bio as host_bio
         FROM Events e
@@ -937,6 +1076,14 @@ def cancel_event(event_id: str, host_id: str, cancel_reason: str) -> Dict[str, A
             f"⚠️ Event '{event['title']}' was cancelled by the host. Reason: {cancel_reason}. Any held credits have been refunded."
         )
 
+    # Fraud integration: record host cancellation if attendees had joined
+    if len(affected_user_ids) > 0:
+        try:
+            from agent.fraud import record_host_cancellation
+            record_host_cancellation(host_id, event_id)
+        except Exception as e:
+            logger.warning(f"Fraud record_host_cancellation failed: {e}")
+
     return {
         "status": "cancelled",
         "cancel_reason": cancel_reason,
@@ -949,6 +1096,9 @@ def get_my_events(user_id: str) -> Dict[str, Any]:
     GET /api/events/mine
     Returns hosted and joined events split into upcoming and past.
     """
+    auto_abandon_stale_events()
+    check_and_send_event_reminders(user_id)
+
     now_utc = datetime.now(timezone.utc)
 
     # 1. Hosted events
@@ -1062,4 +1212,449 @@ def get_my_events(user_id: str) -> Dict[str, Any]:
             "upcoming": joined_upcoming,
             "past": joined_past
         }
+    }
+
+
+# ---------------------------------------------------------------------------
+# Part B: Group Chat, Attendance & Completion, Ratings
+# ---------------------------------------------------------------------------
+
+def get_event_messages(event_id: str, user_id: str, after_id: Optional[str] = None) -> Dict[str, Any]:
+    """
+    GET /api/events/{id}/messages
+    Only the host and users with status 'confirmed' or 'attended' may read.
+    Waitlisted, cancelled and outsiders receive HTTP 403.
+    Supports ?after_id= for polling.
+    """
+    # 1. Fetch Event
+    ev_rows = fetch_query("SELECT id, host_id FROM Events WHERE id = ?", (event_id,))
+    if not ev_rows:
+        raise HTTPException(status_code=404, detail="Event not found.")
+    event = ev_rows[0]
+
+    # 2. Check permission: host OR confirmed/attended participant
+    is_host = (event["host_id"] == user_id)
+    part_rows = fetch_query(
+        "SELECT status FROM EventParticipants WHERE event_id = ? AND user_id = ?",
+        (event_id, user_id)
+    )
+    part_status = part_rows[0]["status"] if part_rows else None
+
+    if not is_host and part_status not in ("confirmed", "attended"):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: Only the host and confirmed or attended participants can access group chat."
+        )
+
+    # 3. Query messages
+    if after_id:
+        after_rows = fetch_query(
+            "SELECT created_at FROM EventMessages WHERE id = ? AND event_id = ?",
+            (after_id, event_id)
+        )
+        if after_rows:
+            after_created = after_rows[0]["created_at"]
+            msg_rows = fetch_query("""
+                SELECT m.id, m.event_id, m.sender_id, m.content, m.created_at, u.name as sender_name
+                FROM EventMessages m
+                JOIN Users u ON m.sender_id = u.id
+                WHERE m.event_id = ? AND m.is_flagged = 0 AND (m.created_at > ? OR (m.created_at = ? AND m.id != ?))
+                ORDER BY m.created_at ASC
+            """, (event_id, after_created, after_created, after_id))
+        else:
+            msg_rows = fetch_query("""
+                SELECT m.id, m.event_id, m.sender_id, m.content, m.created_at, u.name as sender_name
+                FROM EventMessages m
+                JOIN Users u ON m.sender_id = u.id
+                WHERE m.event_id = ? AND m.is_flagged = 0
+                ORDER BY m.created_at ASC
+            """, (event_id,))
+    else:
+        msg_rows = fetch_query("""
+            SELECT m.id, m.event_id, m.sender_id, m.content, m.created_at, u.name as sender_name
+            FROM EventMessages m
+            JOIN Users u ON m.sender_id = u.id
+            WHERE m.event_id = ? AND m.is_flagged = 0
+            ORDER BY m.created_at ASC
+        """, (event_id,))
+
+    return {
+        "event_id": event_id,
+        "messages": [
+            {
+                "id": m["id"],
+                "sender_id": m["sender_id"],
+                "sender_name": m["sender_name"],
+                "content": m["content"],
+                "created_at": m["created_at"],
+                "is_me": (m["sender_id"] == user_id)
+            }
+            for m in msg_rows
+        ]
+    }
+
+
+def post_event_message(event_id: str, user_id: str, content: str) -> Dict[str, Any]:
+    """
+    POST /api/events/{id}/messages
+    - Host and confirmed/attended attendees only (403 otherwise).
+    - Max message length 1000 characters (422 otherwise).
+    - Rate limit: 20 messages/minute/user (429 otherwise).
+    - Chat moderation check: flagged content is rejected with 422 and not stored.
+    - Throttled in-app notification (at most 1 per recipient per event per 5 minutes).
+    """
+    content = (content or "").strip()
+    if not content:
+        raise HTTPException(status_code=422, detail="Message content cannot be empty.")
+    if len(content) > 1000:
+        raise HTTPException(status_code=422, detail="Message exceeds maximum length of 1000 characters.")
+
+    # 1. Fetch Event
+    ev_rows = fetch_query("SELECT id, host_id, title FROM Events WHERE id = ?", (event_id,))
+    if not ev_rows:
+        raise HTTPException(status_code=404, detail="Event not found.")
+    event = ev_rows[0]
+
+    # 2. Check permission
+    is_host = (event["host_id"] == user_id)
+    part_rows = fetch_query(
+        "SELECT status FROM EventParticipants WHERE event_id = ? AND user_id = ?",
+        (event_id, user_id)
+    )
+    part_status = part_rows[0]["status"] if part_rows else None
+
+    if not is_host and part_status not in ("confirmed", "attended"):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: Only the host and confirmed or attended participants can post to group chat."
+        )
+
+    # 3. Rate limiting: 20 messages per minute per user
+    recent_cnt_rows = fetch_query("""
+        SELECT COUNT(*) as cnt
+        FROM EventMessages
+        WHERE sender_id = ? AND datetime(created_at) >= datetime('now', '-60 seconds')
+    """, (user_id,))
+    recent_count = recent_cnt_rows[0]["cnt"] if recent_cnt_rows else 0
+    if recent_count >= 20:
+        raise HTTPException(status_code=429, detail="Rate limit exceeded. Maximum 20 messages per minute.")
+
+    # 4. Moderation
+    try:
+        mod_result = chat_moderation(content)
+        if isinstance(mod_result, str):
+            try:
+                mod_data = json.loads(mod_result)
+            except Exception:
+                mod_data = {"flagged": False}
+        else:
+            mod_data = mod_result or {}
+
+        if mod_data.get("flagged"):
+            reason = mod_data.get("reason", "Content violates community safety guidelines.")
+            raise HTTPException(status_code=422, detail=f"Message rejected by content moderation: {reason}")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.warning(f"Error executing chat moderation: {e}")
+
+    # 5. Insert message into EventMessages
+    msg_id = str(uuid.uuid4())
+    run_query("""
+        INSERT INTO EventMessages (id, event_id, sender_id, content, is_flagged, created_at)
+        VALUES (?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
+    """, (msg_id, event_id, user_id, content))
+
+    # 6. Throttled notification to other members
+    recipients = set()
+    if event["host_id"] != user_id:
+        recipients.add(event["host_id"])
+
+    parts = fetch_query("""
+        SELECT user_id FROM EventParticipants
+        WHERE event_id = ? AND status IN ('confirmed', 'attended') AND user_id != ?
+    """, (event_id, user_id))
+    for p in parts:
+        recipients.add(p["user_id"])
+
+    sender_info = fetch_query("SELECT name FROM Users WHERE id = ?", (user_id,))
+    sender_name = sender_info[0]["name"] if sender_info and sender_info[0]["name"] else "A member"
+
+    for r_uid in recipients:
+        try:
+            # Check throttling: max 1 notification per recipient per event per 5 minutes
+            recent_notif = fetch_query("""
+                SELECT COUNT(*) as cnt FROM Notifications
+                WHERE user_id = ?
+                  AND content LIKE ?
+                  AND datetime(created_at) >= datetime('now', '-5 minutes')
+            """, (r_uid, f"%[{event_id}]%"))
+            if not recent_notif or recent_notif[0]["cnt"] == 0:
+                snippet = content[:60] + ("..." if len(content) > 60 else "")
+                send_event_notification(
+                    r_uid,
+                    f"💬 [{event_id}] {sender_name} in '{event['title']}': {snippet}"
+                )
+        except Exception as e:
+            logger.warning(f"Error sending group chat notification to {r_uid}: {e}")
+
+    return {
+        "id": msg_id,
+        "event_id": event_id,
+        "sender_id": user_id,
+        "sender_name": sender_name,
+        "content": content,
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+
+
+def complete_event(event_id: str, host_id: str, attendee_ids_present: List[str]) -> Dict[str, Any]:
+    """
+    POST /api/events/{id}/complete with body { attendee_ids_present: [...] }
+    - Allowed only after starts_at and only while status is open/full (409 otherwise).
+    - 403 for non-hosts.
+    - Reject ids that are not confirmed attendees of this event (422).
+    - In ONE transaction (BEGIN IMMEDIATE):
+        Mark listed confirmed attendees 'attended' and the other confirmed attendees 'no_show'.
+        Release credits_held for ALL of them to the host's balance (no-shows still pay).
+        Set Events.status 'completed' and completed_at.
+    - Idempotent: a second call returns 409 and never pays the host twice.
+    - Integrations: Gamification (streaks & badges) wrapped in try/except.
+    """
+    attendee_ids_present = attendee_ids_present or []
+
+    # 1. Fetch Event
+    ev_rows = fetch_query("SELECT * FROM Events WHERE id = ?", (event_id,))
+    if not ev_rows:
+        raise HTTPException(status_code=404, detail="Event not found.")
+    event = ev_rows[0]
+
+    # Host check
+    if event["host_id"] != host_id:
+        raise HTTPException(status_code=403, detail="Only the event host can mark completion.")
+
+    # Status check
+    if event["status"] in ("completed", "cancelled"):
+        raise HTTPException(status_code=409, detail=f"Cannot complete an event that is already {event['status']}.")
+
+    # Start time check
+    now_utc = datetime.now(timezone.utc)
+    ev_starts = parse_iso_datetime(event["starts_at"])
+    if now_utc < ev_starts:
+        raise HTTPException(status_code=409, detail="Cannot complete an event before its scheduled start time.")
+
+    # 2. Fetch all confirmed participants of this event
+    confirmed_rows = fetch_query(
+        "SELECT user_id FROM EventParticipants WHERE event_id = ? AND status = 'confirmed'",
+        (event_id,)
+    )
+    confirmed_uids = {r["user_id"] for r in confirmed_rows}
+
+    # Validate that every attendee ID provided is an actual confirmed attendee
+    for pid in attendee_ids_present:
+        if pid not in confirmed_uids:
+            raise HTTPException(
+                status_code=422,
+                detail=f"User {pid} is not a confirmed attendee of this event."
+            )
+
+    # 3. Transactional update: BEGIN IMMEDIATE
+    conn = _get_conn()
+    conn.isolation_level = None
+    total_credits_released = 0
+    attended_count = 0
+    no_show_count = 0
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        c = conn.cursor()
+
+        # Idempotency guard inside transaction
+        c.execute("SELECT status FROM Events WHERE id = ?", (event_id,))
+        current_status = c.fetchone()
+        if not current_status or current_status[0] in ("completed", "cancelled"):
+            conn.execute("ROLLBACK")
+            raise HTTPException(status_code=409, detail="Event is already completed or cancelled.")
+
+        # Re-fetch confirmed participants under lock
+        c.execute(
+            "SELECT id, user_id, credits_held FROM EventParticipants WHERE event_id = ? AND status = 'confirmed'",
+            (event_id,)
+        )
+        participant_records = c.fetchall()
+
+        for part_id, uid, held in participant_records:
+            is_present = (uid in attendee_ids_present)
+            new_status = "attended" if is_present else "no_show"
+            if is_present:
+                attended_count += 1
+            else:
+                no_show_count += 1
+
+            # Update status and clear credits_held on the participant record
+            c.execute("""
+                UPDATE EventParticipants
+                SET status = ?, credits_held = 0
+                WHERE id = ?
+            """, (new_status, part_id))
+
+            # Both attended and no-show attendees pay host (they reserved a seat!)
+            if held and held > 0:
+                total_credits_released += held
+
+        # Release held credits directly to host wallet balance
+        if total_credits_released > 0:
+            c.execute("UPDATE Users SET wallet_balance = wallet_balance + ? WHERE id = ?", (total_credits_released, host_id))
+
+        # Mark event completed
+        c.execute("""
+            UPDATE Events
+            SET status = 'completed', completed_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+        """, (event_id,))
+
+        conn.execute("COMMIT")
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        logger.error(f"Error completing event {event_id}: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to complete event: {str(e)}")
+    finally:
+        conn.close()
+
+    # 4. Integrations (wrapped in try/except, never fail primary action)
+    try:
+        from agent.gamification import award_event_badges, update_streak
+        # Host gamification
+        try:
+            update_streak(host_id)
+            award_event_badges(host_id)
+        except Exception as ge:
+            logger.warning(f"Gamification update failed for host {host_id}: {ge}")
+
+        # Attended attendees gamification
+        for pid in attendee_ids_present:
+            try:
+                update_streak(pid)
+                award_event_badges(pid)
+            except Exception as ge:
+                logger.warning(f"Gamification update failed for attendee {pid}: {ge}")
+    except Exception as e:
+        logger.warning(f"Gamification integration skipped: {e}")
+
+    # Notify attendees of completion
+    for uid in confirmed_uids:
+        try:
+            st_text = "attended" if uid in attendee_ids_present else "marked as no-show"
+            send_event_notification(
+                uid,
+                f"Event '{event['title']}' has been marked completed by the host. Your attendance status: {st_text}."
+            )
+        except Exception:
+            pass
+
+    return {
+        "status": "completed",
+        "event_id": event_id,
+        "attended_count": attended_count,
+        "no_show_count": no_show_count,
+        "total_credits_released": total_credits_released
+    }
+
+
+def rate_event(event_id: str, user_id: str, rating: int, review_text: Optional[str] = None) -> Dict[str, Any]:
+    """
+    POST /api/events/{id}/rate
+    - Only users with status 'attended' (403 otherwise).
+    - Only after event is completed (409 otherwise).
+    - One rating per user (409 on repeat).
+    - Rating must be integer 1-5 (422 otherwise).
+    - Updates host's trust_score using the unified average of all 1-to-1 ratings
+      (Ratings table) and group event ratings (EventRatings table).
+    """
+    # 1. Validate rating bounds
+    if not isinstance(rating, int) or rating < 1 or rating > 5:
+        raise HTTPException(status_code=422, detail="Rating must be an integer between 1 and 5.")
+
+    # 2. Fetch event
+    ev_rows = fetch_query("SELECT id, host_id, title, status FROM Events WHERE id = ?", (event_id,))
+    if not ev_rows:
+        raise HTTPException(status_code=404, detail="Event not found.")
+    event = ev_rows[0]
+    host_id = event["host_id"]
+
+    # 3. Check completion status
+    if event["status"] != "completed":
+        raise HTTPException(status_code=409, detail="Cannot rate an event that is not yet completed.")
+
+    # 4. Check user attendance status
+    part_rows = fetch_query(
+        "SELECT status FROM EventParticipants WHERE event_id = ? AND user_id = ?",
+        (event_id, user_id)
+    )
+    if not part_rows or part_rows[0]["status"] != "attended":
+        raise HTTPException(status_code=403, detail="Only attendees who attended this event can submit a rating.")
+
+    # 5. Check duplicate rating (UNIQUE event_id, reviewer_id)
+    existing = fetch_query(
+        "SELECT id FROM EventRatings WHERE event_id = ? AND reviewer_id = ?",
+        (event_id, user_id)
+    )
+    if existing:
+        raise HTTPException(status_code=409, detail="You have already rated this event.")
+
+    # 6. Insert rating record
+    rating_id = str(uuid.uuid4())
+    run_query("""
+        INSERT INTO EventRatings (id, event_id, reviewer_id, reviewee_id, rating, review_text, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    """, (rating_id, event_id, user_id, host_id, rating, (review_text or "").strip() or None))
+
+    # 7. Recalculate host's trust_score
+    # Recalculation logic:
+    # SkillSwap trust score is the unified arithmetic average of all ratings received by the user:
+    # 1-to-1 exchange ratings from `Ratings` (reviewee_id = host_id)
+    # AND group event ratings from `EventRatings` (reviewee_id = host_id).
+    all_ratings = fetch_query("""
+        SELECT rating FROM (
+            SELECT rating FROM Ratings WHERE reviewee_id = ?
+            UNION ALL
+            SELECT rating FROM EventRatings WHERE reviewee_id = ?
+        )
+    """, (host_id, host_id))
+
+    new_trust_score = 5.0
+    if all_ratings:
+        total_sum = sum(r["rating"] for r in all_ratings)
+        new_trust_score = round(total_sum / len(all_ratings), 2)
+
+    run_query("UPDATE Users SET trust_score = ? WHERE id = ?", (new_trust_score, host_id))
+
+    # Gamification check for host (e.g. Crowd Favourite badge if 3+ events and avg >= 4.5)
+    try:
+        from agent.gamification import award_event_badges
+        award_event_badges(host_id)
+    except Exception as e:
+        logger.warning(f"Gamification badge check failed after event rating: {e}")
+
+    # Notify host
+    try:
+        send_event_notification(
+            host_id,
+            f"⭐ You received a {rating}-star rating for event '{event['title']}'! Your updated trust score is {new_trust_score}."
+        )
+    except Exception:
+        pass
+
+    return {
+        "status": "success",
+        "rating_id": rating_id,
+        "event_id": event_id,
+        "rating": rating,
+        "host_trust_score": new_trust_score
     }
