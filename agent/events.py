@@ -337,7 +337,8 @@ def auto_abandon_stale_events():
             c.execute("""
                 UPDATE Events
                 SET status = 'cancelled', cancel_reason = 'host did not confirm completion'
-                WHERE id = ?", (event_id,))
+                WHERE id = ?
+            """, (event_id,))
             conn.execute("COMMIT")
             abandoned = True
         except Exception as e:
@@ -682,6 +683,13 @@ def get_event_detail(event_id: str, user_id: str) -> Dict[str, Any]:
     if ev.get("mode") == "in_person" and user and user.get("lat") is not None and user.get("lon") is not None and ev.get("lat") is not None and ev.get("lon") is not None:
         distance_km = round(haversine(user["lat"], user["lon"], ev["lat"], ev["lon"]), 2)
 
+    # Check if user already rated
+    my_rating_row = fetch_query(
+        "SELECT rating, review_text FROM EventRatings WHERE event_id = ? AND reviewer_id = ?",
+        (event_id, user_id)
+    )
+    my_rating = my_rating_row[0] if my_rating_row else None
+
     return {
         "id": ev["id"],
         "title": ev["title"],
@@ -715,6 +723,7 @@ def get_event_detail(event_id: str, user_id: str) -> Dict[str, Any]:
         "my_status": my_status,
         "my_credits_held": credits_held,
         "my_waitlist_position": waitlist_position,
+        "my_rating": my_rating,
         "is_host": is_host,
         "participants": participants_view
     }

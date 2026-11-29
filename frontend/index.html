@@ -1002,6 +1002,53 @@
         </div>
       </div>
 
+      <!-- Host Attendance & Completion Panel -->
+      <div id="evModalHostAttendanceBox" style="display:none; background:rgba(46, 125, 50, 0.08); border:1px solid rgba(46, 125, 50, 0.3); border-radius:10px; padding:16px; margin-bottom:20px;">
+        <div style="font-weight:600; font-size:1rem; margin-bottom:6px; color:var(--success);">📋 Mark Attendance & Complete</div>
+        <p style="font-size:0.85rem; color:var(--text-muted); margin:0 0 12px 0;">Check all attendees present. When completed, held credits from all confirmed attendees will be released to your wallet.</p>
+        <div id="evModalAttendanceChecklist" style="display:flex; flex-direction:column; gap:8px; margin-bottom:14px; max-height:160px; overflow-y:auto;">
+          <!-- dynamically rendered checkboxes -->
+        </div>
+        <button id="btnCompleteEventAction" onclick="submitCompleteEventAction()" style="background:var(--success); color:white; width:auto; padding:8px 18px;">
+          ✅ Complete Event & Claim Credits
+        </button>
+      </div>
+
+      <!-- Rating Section (Attended Users) -->
+      <div id="evModalRatingBox" style="display:none; background:rgba(255, 152, 0, 0.08); border:1px solid rgba(255, 152, 0, 0.3); border-radius:10px; padding:16px; margin-bottom:20px;">
+        <div style="font-weight:600; font-size:1rem; margin-bottom:6px; color:#e65100;">⭐ Rate This Event</div>
+        <div id="evModalRatingForm">
+          <div style="display:flex; gap:8px; align-items:center; margin-bottom:10px;">
+            <label style="font-size:0.88rem; font-weight:600; margin:0;">Your Rating:</label>
+            <select id="evRatingStars" style="width:auto; padding:4px 10px; margin:0;">
+              <option value="5">⭐⭐⭐⭐⭐ (5 - Outstanding)</option>
+              <option value="4">⭐⭐⭐⭐ (4 - Great)</option>
+              <option value="3">⭐⭐⭐ (3 - Good)</option>
+              <option value="2">⭐⭐ (2 - Fair)</option>
+              <option value="1">⭐ (1 - Poor)</option>
+            </select>
+          </div>
+          <input type="text" id="evRatingText" placeholder="Write an optional review..." style="margin-bottom:10px; font-size:0.88rem; padding:8px 12px;">
+          <button onclick="submitEventRatingAction()" style="background:var(--primary); color:white; width:auto; padding:6px 16px; font-size:0.85rem;">Submit Rating</button>
+        </div>
+        <div id="evModalRatingSuccess" style="display:none; font-size:0.9rem; color:var(--success); font-weight:600;"></div>
+      </div>
+
+      <!-- Group Chat Panel -->
+      <div id="evModalChatBox" style="display:none; border:1px solid var(--border); border-radius:10px; overflow:hidden; margin-bottom:20px; background:var(--card-bg);">
+        <div style="padding:10px 14px; background:var(--sidebar-bg); border-bottom:1px solid var(--border); font-weight:600; font-size:0.92rem; display:flex; justify-content:space-between; align-items:center;">
+          <span>💬 Event Group Chat</span>
+          <span style="font-size:0.75rem; color:var(--text-muted); font-weight:normal;">Live polling active</span>
+        </div>
+        <div id="evChatMessages" style="height:180px; overflow-y:auto; padding:12px; display:flex; flex-direction:column; gap:8px; background:var(--surface);">
+          <div style="color:var(--text-muted); font-size:0.85rem; text-align:center;">Loading messages...</div>
+        </div>
+        <div style="display:flex; gap:6px; padding:8px 10px; border-top:1px solid var(--border); background:var(--card-bg);">
+          <input type="text" id="evChatInput" placeholder="Message group attendees..." maxlength="1000" onkeypress="if(event.key==='Enter') sendEventChatMessage()" style="flex:1; margin:0; padding:8px 12px; font-size:0.88rem;">
+          <button onclick="sendEventChatMessage()" id="btnSendEvChat" style="width:auto; padding:8px 16px; font-size:0.88rem;">Send</button>
+        </div>
+      </div>
+
       <!-- Public Safety reminder inside modal -->
       <div style="font-size:0.8rem; color:var(--text-muted); margin-bottom:20px; display:flex; align-items:center; gap:6px;">
         <span>🛡️</span> <span>Always follow public safety guidelines for in-person workshops.</span>
@@ -2852,8 +2899,20 @@ async function loadChatRooms() {
     const dt = new Date(ev.starts_at);
     const dateFormatted = dt.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
+    // "Starting soon" badge if in the future and within 24 hours
+    const nowMs = Date.now();
+    const startMs = dt.getTime();
+    let startingSoonBadge = '';
+    if (startMs > nowMs && (startMs - nowMs) <= 24 * 3600 * 1000 && ev.status !== 'cancelled' && ev.status !== 'completed') {
+      startingSoonBadge = '<span class="badge" style="background:#fff8e1; color:#f57f17; border:1px solid #ffe082;">⏰ Starting soon</span>';
+    }
+
     let statusPill = '';
-    if (ev.status === 'full') {
+    if (ev.status === 'completed') {
+      statusPill = '<span class="badge" style="background:#e3f2fd; color:#1565c0;">COMPLETED</span>';
+    } else if (ev.status === 'cancelled') {
+      statusPill = '<span class="badge" style="background:#e0e0e0; color:#616161;">CANCELLED</span>';
+    } else if (ev.status === 'full') {
       statusPill = '<span class="badge" style="background:#ffebee; color:#c62828;">FULL</span>';
     } else {
       statusPill = `<span style="font-size:0.8rem; color:var(--text-muted);">${ev.spots_left} / ${ev.capacity} spots left</span>`;
@@ -2863,14 +2922,17 @@ async function loadChatRooms() {
     if (ev.my_status === 'confirmed') {
       myBadge = '<span class="badge" style="background:var(--success); color:white;">Joined</span>';
     } else if (ev.my_status === 'waitlisted') {
-      myBadge = '<span class="badge" style="background:#ff9800; color:white;">Waitlisted</span>';
+      const pos = ev.my_waitlist_position ? ` #${ev.my_waitlist_position}` : '';
+      myBadge = `<span class="badge" style="background:#ff9800; color:white;">Waitlisted${pos}</span>`;
+    } else if (ev.my_status === 'attended') {
+      myBadge = '<span class="badge" style="background:#1565c0; color:white;">Attended</span>';
     }
 
     return `
       <div class="card" style="padding:20px; display:flex; flex-direction:column; justify-content:space-between; transition:transform 0.2s;" onmouseover="this.style.transform='translateY(-2px)'" onmouseout="this.style.transform='none'">
         <div>
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:8px; flex-wrap:wrap;">
-            <div style="display:flex; gap:6px;">${modeBadge} ${costBadge}</div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">${modeBadge} ${costBadge} ${startingSoonBadge}</div>
             <div>${myBadge || statusPill}</div>
           </div>
           <h3 style="margin: 0 0 6px 0; font-size:1.15rem; line-height:1.3;">${escapeHtml(ev.title)}</h3>
@@ -2886,13 +2948,182 @@ async function loadChatRooms() {
     `;
   }
 
+  // Event Group Chat Polling state
+  let eventChatPollInterval = null;
+  let lastEventMsgId = null;
+
+  function stopEventChatPolling() {
+    if (eventChatPollInterval) {
+      clearInterval(eventChatPollInterval);
+      eventChatPollInterval = null;
+    }
+    lastEventMsgId = null;
+  }
+
+  async function pollEventMessages(eventId) {
+    if (!eventId || !activeEventDetail || activeEventDetail.id !== eventId) {
+      stopEventChatPolling();
+      return;
+    }
+    const container = document.getElementById('evChatMessages');
+    if (!container) return;
+
+    let url = `/api/events/${eventId}/messages`;
+    if (lastEventMsgId) {
+      url += `?after_id=${encodeURIComponent(lastEventMsgId)}`;
+    }
+
+    try {
+      const res = await fetch(url, { headers: { 'Authorization': 'Bearer ' + token } });
+      if (!res.ok) return;
+      const data = await res.json();
+      const msgs = data.messages || [];
+
+      if (!lastEventMsgId && msgs.length === 0) {
+        container.innerHTML = '<div style="color:var(--text-muted); font-size:0.85rem; text-align:center; padding:16px;">No messages yet. Say hi to your fellow attendees! 👋</div>';
+        return;
+      }
+
+      if (msgs.length > 0) {
+        if (!lastEventMsgId) {
+          container.innerHTML = '';
+        }
+        for (const m of msgs) {
+          lastEventMsgId = m.id;
+          const msgDiv = document.createElement('div');
+          msgDiv.style.cssText = m.is_me
+            ? "align-self:flex-end; background:var(--primary); color:white; padding:8px 12px; border-radius:12px 12px 2px 12px; max-width:80%; font-size:0.88rem; word-break:break-word;"
+            : "align-self:flex-start; background:var(--card-bg); border:1px solid var(--border); color:var(--text-main); padding:8px 12px; border-radius:12px 12px 12px 2px; max-width:80%; font-size:0.88rem; word-break:break-word;";
+
+          const dt = new Date(m.created_at);
+          const timeStr = dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+          msgDiv.innerHTML = `
+            ${!m.is_me ? `<div style="font-size:0.75rem; font-weight:bold; color:var(--primary); margin-bottom:2px;">${escapeHtml(m.sender_name)}</div>` : ''}
+            <div>${escapeHtml(m.content)}</div>
+            <div style="font-size:0.7rem; opacity:0.7; text-align:right; margin-top:2px;">${timeStr}</div>
+          `;
+          container.appendChild(msgDiv);
+        }
+        container.scrollTop = container.scrollHeight;
+      }
+    } catch(err) {
+      console.warn("Event chat poll error:", err);
+    }
+  }
+
+  function startEventChatPolling(eventId) {
+    stopEventChatPolling();
+    pollEventMessages(eventId);
+    eventChatPollInterval = setInterval(() => pollEventMessages(eventId), 3000);
+  }
+
+  async function sendEventChatMessage() {
+    if (!activeEventDetail) return;
+    const input = document.getElementById('evChatInput');
+    const content = (input.value || '').trim();
+    if (!content) return;
+    if (content.length > 1000) {
+      toast("Message exceeds 1000 characters.");
+      return;
+    }
+
+    const btn = document.getElementById('btnSendEvChat');
+    btn.disabled = true;
+
+    try {
+      const res = await fetch(`/api/events/${activeEventDetail.id}/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer ' + token
+        },
+        body: JSON.stringify({ content })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Failed to send message");
+
+      input.value = '';
+      pollEventMessages(activeEventDetail.id);
+    } catch(err) {
+      toast("Chat error: " + err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function submitCompleteEventAction() {
+    if (!activeEventDetail) return;
+    const checkboxes = document.querySelectorAll('.ev-attendance-chk:checked');
+    const attendee_ids_present = Array.from(checkboxes).map(cb => cb.value);
+
+    if (!confirm(`Mark event as completed with ${attendee_ids_present.length} attendee(s) present? This will release all held credits to your wallet.`)) {
+      return;
+    }
+
+    const btn = document.getElementById('btnCompleteEventAction');
+    btn.disabled = true;
+    btn.textContent = 'Completing...';
+
+    try {
+      const res = await fetch(`/api/events/${activeEventDetail.id}/complete`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer ' + token
+        },
+        body: JSON.stringify({ attendee_ids_present })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Failed to complete event");
+
+      toast(`🎉 Event completed! ${data.attended_count} attended, ${data.no_show_count} no-shows. Received ${data.total_credits_released} credits.`);
+      userWalletBalance += (data.total_credits_released || 0);
+      document.getElementById('dashWallet').textContent = userWalletBalance;
+      openEventModal(activeEventDetail.id);
+      filterEvents();
+      loadMyEvents();
+    } catch(err) {
+      toast("Completion error: " + err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '✅ Complete Event & Claim Credits';
+    }
+  }
+
+  async function submitEventRatingAction() {
+    if (!activeEventDetail) return;
+    const stars = parseInt(document.getElementById('evRatingStars').value, 10);
+    const review_text = (document.getElementById('evRatingText').value || '').trim();
+
+    try {
+      const res = await fetch(`/api/events/${activeEventDetail.id}/rate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer ' + token
+        },
+        body: JSON.stringify({ rating: stars, review_text })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Failed to submit rating");
+
+      toast("⭐ Thank you for rating this event!");
+      openEventModal(activeEventDetail.id);
+    } catch(err) {
+      toast("Rating error: " + err.message);
+    }
+  }
+
   async function openEventModal(eventId) {
     const modal = document.getElementById('eventDetailModal');
     modal.classList.remove('hidden');
 
     try {
       const res = await fetch('/api/events/' + eventId, { headers: { 'Authorization': 'Bearer ' + token } });
-      if (!res.ok) throw new Error("Failed to load event details");
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || "Failed to load event details");
+      }
       const ev = await res.json();
       activeEventDetail = ev;
 
@@ -2902,7 +3133,11 @@ async function loadChatRooms() {
       document.getElementById('evModalCostBadge').textContent = (ev.credit_cost === 0) ? 'Free' : `🪙 ${ev.credit_cost} credits`;
 
       const statusBadge = document.getElementById('evModalStatusBadge');
-      if (ev.status === 'full') {
+      if (ev.status === 'completed') {
+        statusBadge.textContent = 'COMPLETED';
+        statusBadge.style.background = '#e3f2fd';
+        statusBadge.style.color = '#1565c0';
+      } else if (ev.status === 'full') {
         statusBadge.textContent = 'FULL';
         statusBadge.style.background = '#ffebee';
         statusBadge.style.color = '#c62828';
@@ -2948,12 +3183,63 @@ async function loadChatRooms() {
           let stColor = '#2e7d32';
           if (p.status === 'waitlisted') stColor = '#ff9800';
           if (p.status === 'cancelled') stColor = '#757575';
+          if (p.status === 'attended') stColor = '#1565c0';
           return `<span class="badge" style="background:var(--card-bg); border:1px solid var(--border); font-size:0.8rem;">
             ${escapeHtml(p.name)} <span style="color:${stColor}; font-weight:bold;">(${p.status}${p.waitlist_position ? ' #' + p.waitlist_position : ''})</span>
           </span>`;
         }).join('');
       } else {
         partContainer.innerHTML = '<span style="color:var(--text-muted); font-size:0.85rem;">No attendees confirmed yet.</span>';
+      }
+
+      // Host Attendance Box
+      const hostAttendanceBox = document.getElementById('evModalHostAttendanceBox');
+      const hasStarted = (new Date(ev.starts_at) <= new Date());
+      if (ev.is_host && (ev.status === 'open' || ev.status === 'full') && hasStarted) {
+        hostAttendanceBox.style.display = 'block';
+        const checklist = document.getElementById('evModalAttendanceChecklist');
+        const confirmedList = (ev.participants || []).filter(p => p.status === 'confirmed');
+        if (confirmedList.length === 0) {
+          checklist.innerHTML = '<span style="color:var(--text-muted); font-size:0.85rem;">No confirmed attendees joined this event.</span>';
+        } else {
+          checklist.innerHTML = confirmedList.map(p => `
+            <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.9rem; margin:0;">
+              <input type="checkbox" class="ev-attendance-chk" value="${p.user_id}" checked style="width:18px; height:18px; margin:0;">
+              <span>${escapeHtml(p.name)}</span>
+            </label>
+          `).join('');
+        }
+      } else {
+        hostAttendanceBox.style.display = 'none';
+      }
+
+      // Rating Box
+      const ratingBox = document.getElementById('evModalRatingBox');
+      const ratingForm = document.getElementById('evModalRatingForm');
+      const ratingSuccess = document.getElementById('evModalRatingSuccess');
+      if (ev.status === 'completed' && ev.my_status === 'attended') {
+        ratingBox.style.display = 'block';
+        if (ev.my_rating) {
+          ratingForm.style.display = 'none';
+          ratingSuccess.style.display = 'block';
+          ratingSuccess.innerHTML = `⭐ You rated this event ${ev.my_rating.rating}/5${ev.my_rating.review_text ? ': "' + escapeHtml(ev.my_rating.review_text) + '"' : ''}`;
+        } else {
+          ratingForm.style.display = 'block';
+          ratingSuccess.style.display = 'none';
+        }
+      } else {
+        ratingBox.style.display = 'none';
+      }
+
+      // Group Chat Box
+      const chatBox = document.getElementById('evModalChatBox');
+      const canChat = ev.is_host || ev.my_status === 'confirmed' || ev.my_status === 'attended';
+      if (canChat) {
+        chatBox.style.display = 'block';
+        startEventChatPolling(ev.id);
+      } else {
+        chatBox.style.display = 'none';
+        stopEventChatPolling();
       }
 
       // Actions row
