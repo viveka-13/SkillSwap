@@ -1350,16 +1350,8 @@ def post_event_message(event_id: str, user_id: str, content: str) -> Dict[str, A
 
     # 4. Moderation
     try:
-        mod_result = chat_moderation(content)
-        if isinstance(mod_result, str):
-            try:
-                mod_data = json.loads(mod_result)
-            except Exception:
-                mod_data = {"flagged": False}
-        else:
-            mod_data = mod_result or {}
-
-        if mod_data.get("flagged"):
+        mod_data = run_moderation(content) or {}
+        if mod_data.get("is_flagged") or mod_data.get("flagged"):
             reason = mod_data.get("reason", "Content violates community safety guidelines.")
             raise HTTPException(status_code=422, detail=f"Message rejected by content moderation: {reason}")
     except HTTPException:

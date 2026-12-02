@@ -3256,7 +3256,12 @@ async function loadChatRooms() {
     container.innerHTML = '';
 
     if (ev.status === 'cancelled') {
-      container.innerHTML = '<span style="color:var(--danger); font-weight:600;">This event has been cancelled.</span>';
+      container.innerHTML = `<span style="color:var(--danger); font-weight:600;">This event has been cancelled${ev.cancel_reason ? ': ' + escapeHtml(ev.cancel_reason) : '.'}</span>`;
+      return;
+    }
+
+    if (ev.status === 'completed') {
+      container.innerHTML = '<span style="color:#1565c0; font-weight:600;">✅ This event has been completed.</span>';
       return;
     }
 
@@ -3311,6 +3316,7 @@ async function loadChatRooms() {
 
   function closeEventModal() {
     document.getElementById('eventDetailModal').classList.add('hidden');
+    stopEventChatPolling();
     activeEventDetail = null;
   }
 
