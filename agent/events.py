@@ -1144,6 +1144,11 @@ def get_my_events(user_id: str) -> Dict[str, Any]:
             "credit_cost": ev.get("credit_cost", 0),
             "status": ev["status"],
             "cancel_reason": ev.get("cancel_reason"),
+            "host": {
+                "id": ev["host_id"],
+                "name": ev["host_name"],
+                "trust_score": ev.get("host_trust_score") or 0.0
+            },
             "is_host": True
         }
         try:

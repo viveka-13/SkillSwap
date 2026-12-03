@@ -2928,6 +2928,9 @@ async function loadChatRooms() {
       myBadge = '<span class="badge" style="background:#1565c0; color:white;">Attended</span>';
     }
 
+    const hostName = (ev.host && ev.host.name) ? ev.host.name : (ev.is_host ? 'You' : 'Host');
+    const hostScore = (ev.host && ev.host.trust_score != null) ? Number(ev.host.trust_score).toFixed(1) : '0.0';
+
     return `
       <div class="card" style="padding:20px; display:flex; flex-direction:column; justify-content:space-between; transition:transform 0.2s;" onmouseover="this.style.transform='translateY(-2px)'" onmouseout="this.style.transform='none'">
         <div>
@@ -2938,7 +2941,7 @@ async function loadChatRooms() {
           <h3 style="margin: 0 0 6px 0; font-size:1.15rem; line-height:1.3;">${escapeHtml(ev.title)}</h3>
           <div style="font-size:0.85rem; color:var(--primary); font-weight:600; margin-bottom:10px;">🎓 Skill: ${escapeHtml(ev.skill_name)}</div>
           <div style="font-size:0.85rem; color:var(--text-muted); margin-bottom:4px;">📅 ${dateFormatted} (${ev.duration_minutes}m)</div>
-          <div style="font-size:0.85rem; color:var(--text-muted); margin-bottom:16px;">👤 Host: ${escapeHtml(ev.host.name)} (⭐ ${ev.host.trust_score.toFixed(1)})</div>
+          <div style="font-size:0.85rem; color:var(--text-muted); margin-bottom:16px;">👤 Host: ${escapeHtml(hostName)} (⭐ ${hostScore})</div>
         </div>
         <div style="display:flex; justify-content:space-between; align-items:center; pt:8px; border-top:1px solid var(--border);">
           <span style="font-size:0.8rem; color:var(--text-muted);">${ev.confirmed_count} Confirmed</span>
@@ -3446,7 +3449,10 @@ async function loadChatRooms() {
     const joinedContainer = document.getElementById('myJoinedEvents');
     try {
       const res = await fetch('/api/events/mine', { headers: { 'Authorization': 'Bearer ' + token } });
-      if (!res.ok) throw new Error("Failed to load your events");
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || "Failed to load your events");
+      }
       const data = await res.json();
 
       // Hosted
@@ -3465,8 +3471,9 @@ async function loadChatRooms() {
         joinedContainer.innerHTML = joinedList.map(ev => renderEventCard(ev)).join('');
       }
     } catch(e) {
-      hostedContainer.innerHTML = '<p style="color:var(--danger);">Error loading your hosted events.</p>';
-      joinedContainer.innerHTML = '<p style="color:var(--danger);">Error loading your joined events.</p>';
+      const msg = escapeHtml(e.message || "Error loading events.");
+      hostedContainer.innerHTML = `<p style="color:var(--danger);">Error loading your hosted events: ${msg}</p>`;
+      joinedContainer.innerHTML = `<p style="color:var(--danger);">Error loading your joined events: ${msg}</p>`;
     }
   }
 
