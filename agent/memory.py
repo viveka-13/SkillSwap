@@ -359,6 +359,46 @@ def init_db():
     """)
     c.execute("CREATE INDEX IF NOT EXISTS idx_event_ratings_reviewee ON EventRatings(reviewee_id);")
 
+    # --- Split Trust Score Migrations ---
+    trust_columns_just_added = False
+    for col, coltype in [
+        ("skill_quality_score", "REAL"),
+        ("reliability_score", "REAL"),
+        ("skill_rating_count", "INTEGER DEFAULT 0"),
+        ("reliability_event_count", "INTEGER DEFAULT 0"),
+    ]:
+        try:
+            c.execute(f"ALTER TABLE Users ADD COLUMN {col} {coltype}")
+            if col == "skill_quality_score":
+                trust_columns_just_added = True
+        except Exception:
+            pass  # Column already exists
+
+    for tbl in ("Ratings", "EventRatings"):
+        for col, coltype in [
+            ("skill_rating", "INTEGER"),
+            ("reliability_rating", "INTEGER"),
+        ]:
+            try:
+                c.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {coltype}")
+            except Exception:
+                pass  # Column already exists
+        c.execute(f"UPDATE {tbl} SET skill_rating = rating WHERE skill_rating IS NULL AND rating IS NOT NULL")
+
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS TrustHistory (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            skill_quality_score REAL,
+            reliability_score REAL,
+            overall_score REAL,
+            reason TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES Users(id)
+        );
+    """)
+    c.execute("CREATE INDEX IF NOT EXISTS idx_trust_history_user ON TrustHistory(user_id, created_at);")
+
 
     # --- Message deletion columns (WhatsApp-style) ---
     for table in ["Messages", "VoiceMessages", "YoutubeLinks"]:
@@ -378,7 +418,9 @@ def init_db():
     finally:
         conn.close()
 
-init_db()
+    return trust_columns_just_added
+
+_TRUST_MIGRATION_JUST_RAN = init_db()
 
 def _get_conn():
     # Increase timeout significantly and use WAL mode to handle concurrency better

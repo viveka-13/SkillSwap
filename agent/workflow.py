@@ -6,6 +6,14 @@ from langchain_core.messages import HumanMessage
 from langchain_groq import ChatGroq
 from agent.tools import match_skills, calculate_distance, check_wallet
 from agent.memory import fetch_query, run_query
+from agent.trust import (
+    IS_NEW_THRESHOLD,
+    OVERALL_SKILL_WEIGHT,
+    OVERALL_RELIABILITY_WEIGHT,
+    LOW_RELIABILITY_THRESHOLD,
+    LOW_RELIABILITY_MIN_COUNT,
+    LOW_RELIABILITY_PENALTY,
+)
 
 class MatchState(TypedDict):
     user_id: str
@@ -47,9 +55,18 @@ def semantic_matching(state: MatchState) -> MatchState:
     matched_users = []
     for uid in offered_matches:
         if uid == state["user_id"]: continue
-        rows = fetch_query("SELECT id, name, city, lat, lon, trust_score FROM Users WHERE id = ?", (uid,))
+        rows = fetch_query(
+            """SELECT id, name, city, lat, lon, trust_score,
+                      skill_quality_score, reliability_score,
+                      skill_rating_count, reliability_event_count
+               FROM Users WHERE id = ?""",
+            (uid,),
+        )
         if rows:
             u = rows[0]
+            sc = u.get("skill_rating_count") or 0
+            rc = u.get("reliability_event_count") or 0
+            u["is_new"] = (sc + rc) < IS_NEW_THRESHOLD
             dist = calculate_distance.invoke({"lat1": state["lat"], "lon1": state["lon"], "lat2": u["lat"], "lon2": u["lon"]})
             u["distance"] = dist
             matched_users.append(u)
