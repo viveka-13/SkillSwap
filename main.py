@@ -19,10 +19,18 @@ import bcrypt
 
 from agent.workflow import run_matchmaking
 from agent.push import send_push_to_user
-from agent.memory import run_query, fetch_query, skills_collection
+from agent.memory import run_query, fetch_query, skills_collection, _TRUST_MIGRATION_JUST_RAN
 
 import logging
 logger = logging.getLogger(__name__)
+
+# Run one-time trust backfill if the split-trust columns were just added to an existing DB
+if _TRUST_MIGRATION_JUST_RAN:
+    try:
+        from agent.trust import recompute_all
+        recompute_all()
+    except Exception:
+        logger.exception("Startup split-trust backfill failed")
 
 # Fraud detection imports (lazy to avoid circular imports at module level)
 def _get_fraud_module():
@@ -429,11 +437,36 @@ async def resolve_fraud_flag(flag_id: str, user_id: str = Depends(get_current_us
         
     return {"status": "resolved"}
 
+@app.post("/api/admin/trust/recompute-all")
+async def admin_recompute_all_trust(user_id: str = Depends(get_current_user_id)):
+    """Recompute split trust scores for all users (same auth guard as /api/admin/fraud-flags)."""
+    from agent.trust import recompute_all
+    count = recompute_all()
+    return {"status": "ok", "users_recomputed": count}
+
+@app.get("/api/users/{target_user_id}/trust")
+async def get_user_trust(target_user_id: str, user_id: str = Depends(get_current_user_id)):
+    """Return split trust breakdown; includes TrustHistory only when viewing own profile."""
+    from agent.trust import get_trust_breakdown
+    breakdown = get_trust_breakdown(target_user_id, viewer_id=user_id)
+    if not breakdown:
+        raise HTTPException(status_code=404, detail="User not found")
+    return breakdown
+
 @app.get("/api/dashboard")
 async def get_dashboard(user_id: str = Depends(get_current_user_id)):
-    rows = fetch_query("SELECT id, name, email, city, lat, lon, bio, trust_score, wallet_balance FROM Users WHERE id = ?", (user_id,))
+    from agent.trust import IS_NEW_THRESHOLD
+    rows = fetch_query(
+        """SELECT id, name, email, city, lat, lon, bio, trust_score, wallet_balance,
+                  skill_quality_score, reliability_score, skill_rating_count, reliability_event_count
+           FROM Users WHERE id = ?""",
+        (user_id,),
+    )
     if not rows: raise HTTPException(404)
     user = rows[0]
+    sc = user.get("skill_rating_count") or 0
+    rc = user.get("reliability_event_count") or 0
+    user["is_new"] = (sc + rc) < IS_NEW_THRESHOLD
     
     offered = fetch_query("SELECT skill_name FROM Skills WHERE user_id = ? AND type = 'offered'", (user_id,))
     needed = fetch_query("SELECT skill_name FROM Skills WHERE user_id = ? AND type = 'needed'", (user_id,))
@@ -561,6 +594,14 @@ async def confirm_exchange(match_id: str, user_id: str = Depends(get_current_use
             check_and_award_badges(match["user2_id"])
         except Exception:
             logger.exception("Gamification hook failed for match %s", match_id)
+
+        # Split trust recompute hook (non-blocking)
+        try:
+            from agent.trust import recompute_trust
+            recompute_trust(match["user1_id"], "exchange completed")
+            recompute_trust(match["user2_id"], "exchange completed")
+        except Exception:
+            logger.exception("Trust recompute failed on exchange confirm %s", match_id)
         
         return {"status": "completed", "message": "Exchange completed, credits released."}
     else:
@@ -604,6 +645,14 @@ async def remove_connection(match_id: str, user_id: str = Depends(get_current_us
         "INSERT INTO Notifications (id, user_id, content) VALUES (?, ?, ?)",
         (str(uuid.uuid4()), other_user_id, "ℹ️ A connection you were in has ended. Your chat history remains visible.")
     )
+
+    # Split trust recompute hook (non-blocking)
+    try:
+        from agent.trust import recompute_trust
+        recompute_trust(match["user1_id"], "cancelled after accept")
+        recompute_trust(match["user2_id"], "cancelled after accept")
+    except Exception:
+        logger.exception("Trust recompute failed on remove_connection %s", match_id)
     
     return {"status": "removed", "message": "Connection removed successfully."}
 
@@ -638,10 +687,101 @@ async def cancel_exchange(match_id: str, user_id: str = Depends(get_current_user
         detect_ghosting(other_user_id)
     except Exception:
         logger.exception("Ghosting detection failed for cancel on match %s", match_id)
+
+    # Split trust recompute hook (non-blocking)
+    try:
+        from agent.trust import recompute_trust
+        recompute_trust(match["user1_id"], "cancelled after accept")
+        recompute_trust(match["user2_id"], "cancelled after accept")
+    except Exception:
+        logger.exception("Trust recompute failed on cancel_exchange %s", match_id)
     
     return {"status": "cancelled", "message": "Exchange cancelled, credits refunded."}
 
     return {"notifications": notifs}
+
+class RateExchangeRequest(BaseModel):
+    rating: Optional[int] = None
+    skill_rating: Optional[int] = None
+    reliability_rating: Optional[int] = None
+    review_text: Optional[str] = None
+
+@app.post("/api/exchange/{match_id}/rate", status_code=201)
+async def rate_exchange(match_id: str, req: RateExchangeRequest, user_id: str = Depends(get_current_user_id)):
+    """Rate a completed 1-to-1 exchange with skill_rating and reliability_rating (or legacy rating)."""
+    match_rows = fetch_query("SELECT * FROM Matches WHERE id = ?", (match_id,))
+    if not match_rows:
+        raise HTTPException(status_code=404, detail="Exchange match not found.")
+    match = match_rows[0]
+
+    if user_id not in (match["user1_id"], match["user2_id"]):
+        raise HTTPException(status_code=403, detail="Only participants of this exchange can rate it.")
+
+    if match["status"] != "completed":
+        raise HTTPException(status_code=409, detail="Cannot rate an exchange before it is completed.")
+
+    skill_rating = req.skill_rating
+    reliability_rating = req.reliability_rating
+    if skill_rating is None and reliability_rating is None:
+        if req.rating is None:
+            raise HTTPException(status_code=422, detail="skill_rating and reliability_rating (or legacy rating) are required.")
+        skill_rating = req.rating
+        reliability_rating = None
+
+    for val, label in [(skill_rating, "skill_rating"), (reliability_rating, "reliability_rating")]:
+        if val is not None:
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > 5:
+                raise HTTPException(status_code=422, detail=f"{label} must be an integer between 1 and 5.")
+
+    if skill_rating is None:
+        raise HTTPException(status_code=422, detail="skill_rating must be an integer between 1 and 5.")
+
+    existing = fetch_query(
+        "SELECT id FROM Ratings WHERE exchange_id = ? AND reviewer_id = ?",
+        (match_id, user_id),
+    )
+    if existing:
+        raise HTTPException(status_code=409, detail="You have already rated this exchange.")
+
+    reviewee_id = match["user2_id"] if user_id == match["user1_id"] else match["user1_id"]
+    legacy_rating = (
+        round((skill_rating + reliability_rating) / 2)
+        if reliability_rating is not None
+        else skill_rating
+    )
+
+    rating_id = str(uuid.uuid4())
+    run_query(
+        """
+        INSERT INTO Ratings (id, exchange_id, reviewer_id, reviewee_id, rating, skill_rating, reliability_rating, review_text, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        """,
+        (rating_id, match_id, user_id, reviewee_id, legacy_rating, skill_rating, reliability_rating, (req.review_text or "").strip() or None),
+    )
+
+    trust_res = None
+    try:
+        from agent.trust import recompute_trust
+        trust_res = recompute_trust(reviewee_id, "new rating")
+    except Exception:
+        logger.exception("Trust recompute failed on 1-to-1 rating for user %s", reviewee_id)
+
+    try:
+        from agent.gamification import check_and_award_badges
+        check_and_award_badges(reviewee_id)
+    except Exception:
+        logger.exception("Gamification hook failed on 1-to-1 rating for user %s", reviewee_id)
+
+    return {
+        "status": "success",
+        "rating_id": rating_id,
+        "exchange_id": match_id,
+        "rating": legacy_rating,
+        "skill_rating": skill_rating,
+        "reliability_rating": reliability_rating,
+        "reviewee_trust": trust_res,
+    }
+
 
 @app.get("/api/exchange/pending")
 async def get_pending_requests(user_id: str = Depends(get_current_user_id)):
@@ -1381,8 +1521,11 @@ async def gamification_leaderboard(city: str = "", user_id: str = Depends(get_cu
     if not city:
         return {"leaderboard": [], "city": ""}
 
+    from agent.trust import IS_NEW_THRESHOLD
     leaderboard = fetch_query(
         """SELECT u.id, u.name, u.city, u.trust_score,
+                  u.skill_quality_score, u.reliability_score,
+                  u.skill_rating_count, u.reliability_event_count,
                   COUNT(CASE WHEN m.status = 'completed' THEN 1 END) as completed_exchanges,
                   (COUNT(CASE WHEN m.status = 'completed' THEN 1 END) * 2 + COALESCE(u.trust_score, 0)) as score
            FROM Users u
@@ -1394,9 +1537,12 @@ async def gamification_leaderboard(city: str = "", user_id: str = Depends(get_cu
         (city,)
     )
 
-    # Add rank numbers and badge counts
+    # Add rank numbers, badge counts, and is_new flag
     for i, entry in enumerate(leaderboard):
         entry["rank"] = i + 1
+        sc = entry.get("skill_rating_count") or 0
+        rc = entry.get("reliability_event_count") or 0
+        entry["is_new"] = (sc + rc) < IS_NEW_THRESHOLD
         badge_count = fetch_query(
             "SELECT COUNT(*) as cnt FROM UserBadges WHERE user_id = ?",
             (entry["id"],)
@@ -1437,7 +1583,9 @@ class CompleteEventRequest(BaseModel):
     attendee_ids_present: Optional[List[str]] = []
 
 class RateEventRequest(BaseModel):
-    rating: int
+    rating: Optional[int] = None
+    skill_rating: Optional[int] = None
+    reliability_rating: Optional[int] = None
     review_text: Optional[str] = None
 
 @app.post("/api/events", status_code=201)
@@ -1562,7 +1710,14 @@ async def api_rate_event(
     user_id: str = Depends(get_current_user_id)
 ):
     from agent.events import rate_event
-    return rate_event(event_id=event_id, user_id=user_id, rating=req.rating, review_text=req.review_text)
+    return rate_event(
+        event_id=event_id,
+        user_id=user_id,
+        rating=req.rating,
+        review_text=req.review_text,
+        skill_rating=req.skill_rating,
+        reliability_rating=req.reliability_rating,
+    )
 
 
 if __name__ == "__main__":

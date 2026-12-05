@@ -118,10 +118,36 @@ def mutual_exchange_validation(state: MatchState) -> MatchState:
     state["matched_users"] = validated_users
     return state
 
+def _apply_split_trust_ranking(u: dict, base_score: int) -> int:
+    """Adjust compatibility score using split trust (0.5*skill + 0.5*reliability) and low-reliability penalty."""
+    sq = u.get("skill_quality_score")
+    rel = u.get("reliability_score")
+    rc = u.get("reliability_event_count") or 0
+
+    if sq is not None and rel is not None:
+        blended = OVERALL_SKILL_WEIGHT * sq + OVERALL_RELIABILITY_WEIGHT * rel
+    elif sq is not None:
+        blended = sq
+    elif rel is not None:
+        blended = rel
+    else:
+        blended = 3.5  # Neutral prior for brand-new users
+
+    adjusted = base_score + round((blended - 3.5) * 2)
+    if rel is not None and rel < LOW_RELIABILITY_THRESHOLD and rc >= LOW_RELIABILITY_MIN_COUNT:
+        adjusted -= LOW_RELIABILITY_PENALTY
+    return max(0, min(100, int(adjusted)))
+
+
 def compatibility_scoring(state: MatchState) -> MatchState:
     groq_api_key = os.getenv("GROQ_API_KEY")
     if not groq_api_key:
-        state["scored_matches"] = state["matched_users"]
+        scored = []
+        for u in state["matched_users"]:
+            u["compatibility_score"] = _apply_split_trust_ranking(u, 60 if u.get("valid_exchange") else 5)
+            scored.append(u)
+        scored.sort(key=lambda x: x["compatibility_score"], reverse=True)
+        state["scored_matches"] = scored
         return state
         
     llm = ChatGroq(model_name="openai/gpt-oss-120b", groq_api_key=groq_api_key)
@@ -136,13 +162,15 @@ def compatibility_scoring(state: MatchState) -> MatchState:
             
         they_teach_str = ", ".join(u["skills_they_can_teach"])
         i_help_str = ", ".join(u["skills_you_can_help_them_with"])
+        skill_str = f"{u['skill_quality_score']:.1f}/5" if u.get("skill_quality_score") is not None else "New"
+        rel_str = f"{u['reliability_score']:.1f}/5" if u.get("reliability_score") is not None else "New"
         
         prompt = f"""
         User 1 needs: {they_teach_str} and offers {i_help_str}.
         User 2 ({u['name']}) is a potential match who can teach User 1: {they_teach_str} and needs help with: {i_help_str}.
-        Distance: {u['distance']:.1f}km. Trust Score: {u['trust_score']}.
+        Distance: {u['distance']:.1f}km. Skill Quality: {skill_str}. Reliability: {rel_str}. Overall Trust: {u['trust_score']}.
         
-        Calculate a compatibility score (0-100) and provide a 1-sentence reasoning. Phrase the reasoning as a direct, second-person, headline-style insight (e.g., "You'd learn backend Python from someone who also wants your UI design skills — a strong two-way fit.").
+        Calculate a compatibility score (0-100) and provide a 1-sentence reasoning. Phrase the reasoning as a direct, second-person, headline-style insight and mention their skill quality and/or reliability where relevant.
         Format strictly as:
         Score: 95
         Reason: ...
@@ -159,12 +187,12 @@ def compatibility_scoring(state: MatchState) -> MatchState:
                 elif line.startswith("Reason:"):
                     reason = line.split(":", 1)[1].strip()
             
-            u["compatibility_score"] = score
+            u["compatibility_score"] = _apply_split_trust_ranking(u, score)
             u["ai_reasoning"] = reason
         except Exception as e:
             import traceback
             traceback.print_exc()
-            u["compatibility_score"] = 50
+            u["compatibility_score"] = _apply_split_trust_ranking(u, 50)
             u["ai_reasoning"] = "Fallback scoring." 
             
         scored.append(u)

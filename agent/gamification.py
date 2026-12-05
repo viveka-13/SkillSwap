@@ -75,6 +75,13 @@ INITIAL_BADGES = [
         "criteria_type": "event_rating_threshold",
         "criteria_value": json.dumps({"min_avg": 4.5, "min_events": 3}),
     },
+    {
+        "code": "reliable_partner",
+        "name": "Reliable Partner",
+        "description": "Maintained a reliability score of 4.5+ across 5+ reliability events.",
+        "criteria_type": "reliability_threshold",
+        "criteria_value": json.dumps({"min_score": 4.5, "min_events": 5}),
+    },
 ]
 
 
@@ -255,8 +262,17 @@ def check_and_award_badges(user_id: str):
     Called when an exchange reaches 'completed' status.
     """
     completed_count = _get_user_completed_count(user_id)
-    avg_rating, rating_count = _get_user_rating_stats(user_id)
     current_streak = _get_user_streak(user_id)
+
+    u_rows = fetch_query(
+        "SELECT skill_quality_score, skill_rating_count, reliability_score, reliability_event_count FROM Users WHERE id = ?",
+        (user_id,),
+    )
+    u_trust = u_rows[0] if u_rows else {}
+    skill_quality = u_trust.get("skill_quality_score")
+    skill_count = u_trust.get("skill_rating_count") or 0
+    reliability_score = u_trust.get("reliability_score")
+    reliability_count = u_trust.get("reliability_event_count") or 0
 
     # Get all badge definitions
     all_badges = fetch_query("SELECT * FROM Badges")
@@ -277,9 +293,15 @@ def check_and_award_badges(user_id: str):
             earned = completed_count >= criteria.get("count", 999)
 
         elif badge["criteria_type"] == "rating_threshold":
+            # Uses Bayesian skill_quality_score instead of raw average
             min_avg = criteria.get("min_avg", 5.0)
             min_count = criteria.get("min_count", 1)
-            earned = rating_count >= min_count and avg_rating >= min_avg
+            earned = (skill_quality is not None) and (skill_count >= min_count) and (skill_quality >= min_avg)
+
+        elif badge["criteria_type"] == "reliability_threshold":
+            min_score = criteria.get("min_score", 4.5)
+            min_events = criteria.get("min_events", 5)
+            earned = (reliability_score is not None) and (reliability_count >= min_events) and (reliability_score >= min_score)
 
         elif badge["criteria_type"] == "streak":
             earned = current_streak >= criteria.get("weeks", 999)
@@ -345,3 +367,14 @@ def award_event_badges(user_id: str):
         avg_rating = sum(r["rating"] for r in event_ratings) / len(event_ratings)
         if avg_rating >= 4.5:
             _award_badge_by_code(user_id, "crowd_favourite")
+
+    # 4. Reliable Partner (reliability >= 4.5 with reliability_event_count >= 5)
+    u_rows = fetch_query(
+        "SELECT reliability_score, reliability_event_count FROM Users WHERE id = ?",
+        (user_id,),
+    )
+    if u_rows:
+        rel_score = u_rows[0].get("reliability_score")
+        rel_cnt = u_rows[0].get("reliability_event_count") or 0
+        if rel_score is not None and rel_score >= 4.5 and rel_cnt >= 5:
+            _award_badge_by_code(user_id, "reliable_partner")

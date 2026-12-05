@@ -86,6 +86,24 @@ init_events_tables()
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+def _host_trust_dict(ev: Dict[str, Any], include_bio: bool = False) -> Dict[str, Any]:
+    """Build host summary dict including split trust fields."""
+    from agent.trust import IS_NEW_THRESHOLD
+    sc = ev.get("host_skill_rating_count") or 0
+    rc = ev.get("host_reliability_event_count") or 0
+    d = {
+        "id": ev["host_id"],
+        "name": ev["host_name"],
+        "trust_score": ev.get("host_trust_score") or 0.0,
+        "skill_quality_score": ev.get("host_skill_quality_score"),
+        "reliability_score": ev.get("host_reliability_score"),
+        "is_new": (sc + rc) < IS_NEW_THRESHOLD,
+    }
+    if include_bio:
+        d["bio"] = ev.get("host_bio")
+    return d
+
+
 def parse_iso_datetime(dt_str: str) -> datetime:
     """Parse ISO string into a timezone-aware UTC datetime."""
     clean_str = dt_str.replace("Z", "+00:00").replace(" ", "T")
@@ -358,6 +376,13 @@ def auto_abandon_stale_events():
             except Exception as e:
                 logger.warning(f"Fraud record_host_abandonment failed: {e}")
 
+            # Split trust recompute hook
+            try:
+                from agent.trust import recompute_trust
+                recompute_trust(host_id, "event abandoned")
+            except Exception as e:
+                logger.warning(f"Trust recompute failed on event abandon for host {host_id}: {e}")
+
             # Notify attendees
             for uid in refunded_uids:
                 try:
@@ -449,7 +474,11 @@ def get_events(
 
     # Fetch all candidate events
     raw_events = fetch_query("""
-        SELECT e.*, u.name as host_name, u.trust_score as host_trust_score
+        SELECT e.*, u.name as host_name, u.trust_score as host_trust_score,
+               u.skill_quality_score as host_skill_quality_score,
+               u.reliability_score as host_reliability_score,
+               u.skill_rating_count as host_skill_rating_count,
+               u.reliability_event_count as host_reliability_event_count
         FROM Events e
         JOIN Users u ON e.host_id = u.id
         WHERE e.status IN ('open', 'full')
@@ -530,11 +559,7 @@ def get_events(
             "spots_left": spots_left,
             "credit_cost": ev.get("credit_cost", 0),
             "status": ev["status"],
-            "host": {
-                "id": ev["host_id"],
-                "name": ev["host_name"],
-                "trust_score": ev.get("host_trust_score", 0.0)
-            },
+            "host": _host_trust_dict(ev),
             "distance_km": distance_km,
             "my_status": my_status,
             "_ev_dt": ev_dt
@@ -633,7 +658,11 @@ def get_event_detail(event_id: str, user_id: str) -> Dict[str, Any]:
     check_and_send_event_reminders(user_id)
 
     rows = fetch_query("""
-        SELECT e.*, u.name as host_name, u.trust_score as host_trust_score, u.bio as host_bio
+        SELECT e.*, u.name as host_name, u.trust_score as host_trust_score, u.bio as host_bio,
+               u.skill_quality_score as host_skill_quality_score,
+               u.reliability_score as host_reliability_score,
+               u.skill_rating_count as host_skill_rating_count,
+               u.reliability_event_count as host_reliability_event_count
         FROM Events e
         JOIN Users u ON e.host_id = u.id
         WHERE e.id = ?
@@ -713,12 +742,7 @@ def get_event_detail(event_id: str, user_id: str) -> Dict[str, Any]:
         "cancel_reason": ev.get("cancel_reason"),
         "created_at": ev.get("created_at"),
         "completed_at": ev.get("completed_at"),
-        "host": {
-            "id": ev["host_id"],
-            "name": ev["host_name"],
-            "trust_score": ev.get("host_trust_score", 0.0),
-            "bio": ev.get("host_bio")
-        },
+        "host": _host_trust_dict(ev, include_bio=True),
         "distance_km": distance_km,
         "my_status": my_status,
         "my_credits_held": credits_held,
@@ -1112,7 +1136,11 @@ def get_my_events(user_id: str) -> Dict[str, Any]:
 
     # 1. Hosted events
     hosted_rows = fetch_query("""
-        SELECT e.*, u.name as host_name, u.trust_score as host_trust_score
+        SELECT e.*, u.name as host_name, u.trust_score as host_trust_score,
+               u.skill_quality_score as host_skill_quality_score,
+               u.reliability_score as host_reliability_score,
+               u.skill_rating_count as host_skill_rating_count,
+               u.reliability_event_count as host_reliability_event_count
         FROM Events e
         JOIN Users u ON e.host_id = u.id
         WHERE e.host_id = ?
@@ -1144,11 +1172,7 @@ def get_my_events(user_id: str) -> Dict[str, Any]:
             "credit_cost": ev.get("credit_cost", 0),
             "status": ev["status"],
             "cancel_reason": ev.get("cancel_reason"),
-            "host": {
-                "id": ev["host_id"],
-                "name": ev["host_name"],
-                "trust_score": ev.get("host_trust_score") or 0.0
-            },
+            "host": _host_trust_dict(ev),
             "is_host": True
         }
         try:
@@ -1163,6 +1187,10 @@ def get_my_events(user_id: str) -> Dict[str, Any]:
     # 2. Joined events
     joined_rows = fetch_query("""
         SELECT e.*, u.name as host_name, u.trust_score as host_trust_score,
+               u.skill_quality_score as host_skill_quality_score,
+               u.reliability_score as host_reliability_score,
+               u.skill_rating_count as host_skill_rating_count,
+               u.reliability_event_count as host_reliability_event_count,
                p.status as my_status, p.credits_held as my_credits_held, p.waitlist_position as my_waitlist_position
         FROM EventParticipants p
         JOIN Events e ON p.event_id = e.id
@@ -1200,11 +1228,7 @@ def get_my_events(user_id: str) -> Dict[str, Any]:
             "my_status": my_status,
             "my_credits_held": ev["my_credits_held"],
             "my_waitlist_position": ev["my_waitlist_position"],
-            "host": {
-                "id": ev["host_id"],
-                "name": ev["host_name"],
-                "trust_score": ev.get("host_trust_score", 0.0)
-            },
+            "host": _host_trust_dict(ev),
             "is_host": False
         }
 
@@ -1533,7 +1557,16 @@ def complete_event(event_id: str, host_id: str, attendee_ids_present: List[str])
     finally:
         conn.close()
 
-    # 4. Integrations (wrapped in try/except, never fail primary action)
+    # 4. Split Trust recompute (host and all confirmed attendees — attended & no_show)
+    try:
+        from agent.trust import recompute_trust
+        recompute_trust(host_id, "event completed")
+        for uid in confirmed_uids:
+            recompute_trust(uid, "event completed")
+    except Exception as e:
+        logger.warning(f"Trust recompute failed on event completion {event_id}: {e}")
+
+    # 5. Integrations (wrapped in try/except, never fail primary action)
     try:
         from agent.gamification import award_event_badges, update_streak
         # Host gamification
@@ -1573,19 +1606,43 @@ def complete_event(event_id: str, host_id: str, attendee_ids_present: List[str])
     }
 
 
-def rate_event(event_id: str, user_id: str, rating: int, review_text: Optional[str] = None) -> Dict[str, Any]:
+def rate_event(
+    event_id: str,
+    user_id: str,
+    rating: Optional[int] = None,
+    review_text: Optional[str] = None,
+    skill_rating: Optional[int] = None,
+    reliability_rating: Optional[int] = None,
+) -> Dict[str, Any]:
     """
     POST /api/events/{id}/rate
     - Only users with status 'attended' (403 otherwise).
     - Only after event is completed (409 otherwise).
     - One rating per user (409 on repeat).
-    - Rating must be integer 1-5 (422 otherwise).
-    - Updates host's trust_score using the unified average of all 1-to-1 ratings
-      (Ratings table) and group event ratings (EventRatings table).
+    - Accepts skill_rating & reliability_rating (each 1-5, 422 otherwise),
+      or legacy `rating` (treated as skill_rating with reliability_rating = NULL).
+    - Recomputes host's split trust scores via agent.trust.recompute_trust.
     """
-    # 1. Validate rating bounds
-    if not isinstance(rating, int) or rating < 1 or rating > 5:
-        raise HTTPException(status_code=422, detail="Rating must be an integer between 1 and 5.")
+    # 1. Resolve and validate rating bounds
+    if skill_rating is None and reliability_rating is None:
+        if rating is None:
+            raise HTTPException(status_code=422, detail="skill_rating and reliability_rating (or legacy rating) are required.")
+        skill_rating = rating
+        reliability_rating = None
+
+    for val, label in [(skill_rating, "skill_rating"), (reliability_rating, "reliability_rating")]:
+        if val is not None:
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > 5:
+                raise HTTPException(status_code=422, detail=f"{label} must be an integer between 1 and 5.")
+
+    if skill_rating is None:
+        raise HTTPException(status_code=422, detail="skill_rating must be an integer between 1 and 5.")
+
+    legacy_rating = (
+        round((skill_rating + reliability_rating) / 2)
+        if reliability_rating is not None
+        else skill_rating
+    )
 
     # 2. Fetch event
     ev_rows = fetch_query("SELECT id, host_id, title, status FROM Events WHERE id = ?", (event_id,))
@@ -1617,29 +1674,23 @@ def rate_event(event_id: str, user_id: str, rating: int, review_text: Optional[s
     # 6. Insert rating record
     rating_id = str(uuid.uuid4())
     run_query("""
-        INSERT INTO EventRatings (id, event_id, reviewer_id, reviewee_id, rating, review_text, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-    """, (rating_id, event_id, user_id, host_id, rating, (review_text or "").strip() or None))
+        INSERT INTO EventRatings (id, event_id, reviewer_id, reviewee_id, rating, skill_rating, reliability_rating, review_text, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    """, (rating_id, event_id, user_id, host_id, legacy_rating, skill_rating, reliability_rating, (review_text or "").strip() or None))
 
-    # 7. Recalculate host's trust_score
-    # Recalculation logic:
-    # SkillSwap trust score is the unified arithmetic average of all ratings received by the user:
-    # 1-to-1 exchange ratings from `Ratings` (reviewee_id = host_id)
-    # AND group event ratings from `EventRatings` (reviewee_id = host_id).
-    all_ratings = fetch_query("""
-        SELECT rating FROM (
-            SELECT rating FROM Ratings WHERE reviewee_id = ?
-            UNION ALL
-            SELECT rating FROM EventRatings WHERE reviewee_id = ?
-        )
-    """, (host_id, host_id))
-
-    new_trust_score = 5.0
-    if all_ratings:
-        total_sum = sum(r["rating"] for r in all_ratings)
-        new_trust_score = round(total_sum / len(all_ratings), 2)
-
-    run_query("UPDATE Users SET trust_score = ? WHERE id = ?", (new_trust_score, host_id))
+    # 7. Recompute host's split trust scores (non-blocking)
+    new_trust_score = 0.0
+    skill_quality_score = None
+    reliability_score = None
+    try:
+        from agent.trust import recompute_trust
+        res_trust = recompute_trust(host_id, "new event rating")
+        if res_trust:
+            new_trust_score = res_trust["trust_score"]
+            skill_quality_score = res_trust["skill_quality_score"]
+            reliability_score = res_trust["reliability_score"]
+    except Exception as e:
+        logger.warning(f"Trust recompute failed after event rating for {host_id}: {e}")
 
     # Gamification check for host (e.g. Crowd Favourite badge if 3+ events and avg >= 4.5)
     try:
@@ -1652,7 +1703,7 @@ def rate_event(event_id: str, user_id: str, rating: int, review_text: Optional[s
     try:
         send_event_notification(
             host_id,
-            f"⭐ You received a {rating}-star rating for event '{event['title']}'! Your updated trust score is {new_trust_score}."
+            f"⭐ You received a {legacy_rating}-star rating for event '{event['title']}'! Your updated trust score is {new_trust_score}."
         )
     except Exception:
         pass
@@ -1661,6 +1712,10 @@ def rate_event(event_id: str, user_id: str, rating: int, review_text: Optional[s
         "status": "success",
         "rating_id": rating_id,
         "event_id": event_id,
-        "rating": rating,
-        "host_trust_score": new_trust_score
+        "rating": legacy_rating,
+        "skill_rating": skill_rating,
+        "reliability_rating": reliability_rating,
+        "host_trust_score": new_trust_score,
+        "host_skill_quality_score": skill_quality_score,
+        "host_reliability_score": reliability_score,
     }
