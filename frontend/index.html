@@ -636,6 +636,10 @@
             <div class="stat-label">Total exchanges</div>
           </div>
         </div>
+        <div class="card" style="margin-top: 16px;" id="yourTrustCard">
+          <p class="section-title">🛡️ Your Trust</p>
+          <div id="yourTrustContent"><span style="color:var(--text-muted); font-size:0.9rem;">Loading trust breakdown...</span></div>
+        </div>
         <div class="card" style="margin-top: 16px;">
           <p class="section-title">&#127942; Earned Badges</p>
           <div id="dashBadges" style="display: flex; flex-wrap: wrap; gap: 8px;">
@@ -650,6 +654,10 @@
         <div class="card pending-card">
           <p class="section-title">📨 Incoming Requests</p>
           <div id="pendingContainer"><p style="color:var(--text-muted);">No pending requests.</p></div>
+        </div>
+        <div class="card" style="margin-top: 16px;">
+          <p class="section-title">⭐ Completed Exchanges</p>
+          <div id="completedExchangesContainer"><p style="color:var(--text-muted); font-size:0.9rem;">No completed exchanges yet.</p></div>
         </div>
       </div>
 
@@ -1016,16 +1024,28 @@
 
       <!-- Rating Section (Attended Users) -->
       <div id="evModalRatingBox" style="display:none; background:rgba(255, 152, 0, 0.08); border:1px solid rgba(255, 152, 0, 0.3); border-radius:10px; padding:16px; margin-bottom:20px;">
-        <div style="font-weight:600; font-size:1rem; margin-bottom:6px; color:#e65100;">⭐ Rate This Event</div>
+        <div style="font-weight:600; font-size:1rem; margin-bottom:8px; color:#e65100;">⭐ Rate This Event</div>
         <div id="evModalRatingForm">
-          <div style="display:flex; gap:8px; align-items:center; margin-bottom:10px;">
-            <label style="font-size:0.88rem; font-weight:600; margin:0;">Your Rating:</label>
-            <select id="evRatingStars" style="width:auto; padding:4px 10px; margin:0;">
+          <div style="margin-bottom:10px;">
+            <label style="font-size:0.88rem; font-weight:600; display:block; margin-bottom:2px;">Skill / teaching quality *</label>
+            <div style="font-size:0.78rem; color:var(--text-muted); margin-bottom:4px;">How clearly did the host explain and help you learn?</div>
+            <select id="evRatingSkillStars" required style="width:100%; padding:6px 10px; margin:0;">
               <option value="5">⭐⭐⭐⭐⭐ (5 - Outstanding)</option>
               <option value="4">⭐⭐⭐⭐ (4 - Great)</option>
               <option value="3">⭐⭐⭐ (3 - Good)</option>
               <option value="2">⭐⭐ (2 - Fair)</option>
               <option value="1">⭐ (1 - Poor)</option>
+            </select>
+          </div>
+          <div style="margin-bottom:10px;">
+            <label style="font-size:0.88rem; font-weight:600; display:block; margin-bottom:2px;">Reliability (showed up, kept their word) *</label>
+            <div style="font-size:0.78rem; color:var(--text-muted); margin-bottom:4px;">Did the host start on time and follow through as promised?</div>
+            <select id="evRatingRelStars" required style="width:100%; padding:6px 10px; margin:0;">
+              <option value="5">⭐⭐⭐⭐⭐ (5 - Very Reliable)</option>
+              <option value="4">⭐⭐⭐⭐ (4 - Reliable)</option>
+              <option value="3">⭐⭐⭐ (3 - Mostly Reliable)</option>
+              <option value="2">⭐⭐ (2 - Late / Disorganized)</option>
+              <option value="1">⭐ (1 - Unreliable)</option>
             </select>
           </div>
           <input type="text" id="evRatingText" placeholder="Write an optional review..." style="margin-bottom:10px; font-size:0.88rem; padding:8px 12px;">
@@ -1308,6 +1328,15 @@
     else alert("Login failed. Please check your credentials.");
   }
 
+  function formatSplitTrustHtml(obj) {
+    if (!obj || obj.is_new) {
+      return '<span class="badge" style="background:#e3f2fd; color:#1565c0; font-size:0.75rem;">New</span>';
+    }
+    const sq = obj.skill_quality_score != null ? Number(obj.skill_quality_score).toFixed(1) : '–';
+    const rel = obj.reliability_score != null ? Number(obj.reliability_score).toFixed(1) : '–';
+    return `Skill ${sq} · Reliable ${rel}`;
+  }
+
   async function loadDashboard() {
     const res = await fetch('/api/dashboard', { headers: {'Authorization': 'Bearer ' + token} });
     if (!res.ok) return logout();
@@ -1316,14 +1345,130 @@
     await loadIceConfig();
     initWebSocket();
     document.getElementById('dashWelcome').innerText = `Welcome back, ${data.user.name}!`;
-    document.getElementById('dashTrust').innerText = data.user.trust_score || 0;
+    if (data.user.is_new) {
+      document.getElementById('dashTrust').innerHTML = '<span class="badge" style="background:#e3f2fd; color:#1565c0; font-size:0.95rem;">New</span>';
+    } else {
+      document.getElementById('dashTrust').innerText = (data.user.trust_score || 0).toFixed(1);
+    }
     document.getElementById('dashWallet').innerText = data.user.wallet_balance || 0;
     document.getElementById('dashOffered').innerText = data.skills_offered.join(', ');
     document.getElementById('dashNeeded').innerText = data.skills_needed.join(', ');
     document.getElementById('searchNeeded').value = data.skills_needed[0] || '';
     document.getElementById('searchOffered').value = data.skills_offered[0] || '';
     loadPendingRequests();
+    loadCompletedExchangesForRating();
+    loadYourTrust(currentUserId);
     loadGamificationProfile();
+  }
+
+  async function loadYourTrust(uid) {
+    const box = document.getElementById('yourTrustContent');
+    if (!box || !uid) return;
+    try {
+      const res = await fetch(`/api/users/${uid}/trust`, { headers: {'Authorization': 'Bearer ' + token} });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to load trust breakdown');
+
+      const sqScore = data.skill_quality.score != null ? Number(data.skill_quality.score).toFixed(1) + '/5' : 'New';
+      const relScore = data.reliability.score != null ? Number(data.reliability.score).toFixed(1) + '/5' : 'New';
+      const comp = data.reliability.completion || { completed: 0, not_completed: 0 };
+      const hist = data.history || [];
+
+      const histHtml = hist.length === 0
+        ? '<div style="color:var(--text-muted); font-size:0.82rem;">No trust score changes recorded yet.</div>'
+        : hist.slice(0, 5).map(h => `
+            <div style="display:flex; justify-content:space-between; font-size:0.82rem; padding:4px 0; border-bottom:1px solid var(--border);">
+              <span><strong>${escapeHtml(h.reason || 'update')}</strong></span>
+              <span style="color:var(--text-muted);">Skill ${h.skill_quality_score != null ? Number(h.skill_quality_score).toFixed(2) : '–'} · Rel ${h.reliability_score != null ? Number(h.reliability_score).toFixed(2) : '–'} · Overall ${Number(h.overall_score || 0).toFixed(2)}</span>
+            </div>
+          `).join('');
+
+      box.innerHTML = `
+        <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:12px; margin-bottom:12px;">
+          <div style="padding:12px; border:1px solid var(--border); border-radius:8px; background:var(--surface);">
+            <div style="font-size:0.82rem; color:var(--text-muted);">Skill Quality ${data.is_new ? '<span class="badge" style="background:#e3f2fd; color:#1565c0; font-size:0.72rem;">New</span>' : ''}</div>
+            <div style="font-size:1.4rem; font-weight:700; color:var(--primary);">${sqScore}</div>
+            <div style="font-size:0.8rem; color:var(--text-muted);">based on ${data.skill_quality.count} rating(s)</div>
+            <div style="font-size:0.78rem; color:var(--text-muted); margin-top:4px;">Bayesian average of peer teaching/skill ratings (pulled toward 3.5 until 3+ reviews).</div>
+          </div>
+          <div style="padding:12px; border:1px solid var(--border); border-radius:8px; background:var(--surface);">
+            <div style="font-size:0.82rem; color:var(--text-muted);">Reliability</div>
+            <div style="font-size:1.4rem; font-weight:700; color:var(--success);">${relScore}</div>
+            <div style="font-size:0.8rem; color:var(--text-muted);">based on ${data.reliability.count} signal(s) (${comp.completed} completed, ${comp.not_completed} not completed)</div>
+            <div style="font-size:0.78rem; color:var(--text-muted); margin-top:4px;">60% observed completions vs cancellations/no-shows + 40% peer reliability ratings.</div>
+          </div>
+        </div>
+        <div style="font-size:0.85rem; font-weight:600; margin-bottom:4px;">Recent Score Changes</div>
+        ${histHtml}
+      `;
+    } catch(e) {
+      box.innerHTML = `<span style="color:var(--danger); font-size:0.88rem;">${escapeHtml(e.message)}</span>`;
+    }
+  }
+
+  async function loadCompletedExchangesForRating() {
+    const c = document.getElementById('completedExchangesContainer');
+    if (!c) return;
+    try {
+      const res = await fetch('/api/exchange/history', { headers: {'Authorization': 'Bearer ' + token} });
+      if (!res.ok) return;
+      const data = await res.json();
+      const list = data.history || [];
+      if (list.length === 0) {
+        c.innerHTML = '<p style="color:var(--text-muted); font-size:0.9rem;">No completed exchanges yet.</p>';
+        return;
+      }
+      c.innerHTML = list.map(h => {
+        const partnerName = (h.user1_id === currentUserId) ? h.user2_name : h.user1_name;
+        if (h.already_rated) {
+          return `<div style="padding:10px 0; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center;">
+            <span>Exchange with <strong>${escapeHtml(partnerName)}</strong></span>
+            <span class="badge" style="background:#e8f5e9; color:#2e7d32;">Rated ✓</span>
+          </div>`;
+        }
+        return `<div style="padding:12px; border:1px solid var(--border); border-radius:8px; margin-bottom:8px;">
+          <div style="font-weight:600; margin-bottom:8px;">Rate exchange with ${escapeHtml(partnerName)}</div>
+          <div style="margin-bottom:6px;">
+            <label style="font-size:0.82rem; font-weight:600; display:block;">Skill / teaching quality *</label>
+            <div style="font-size:0.75rem; color:var(--text-muted); margin-bottom:2px;">How helpful and knowledgeable were they?</div>
+            <select id="exSkill_${h.match_id}" style="width:100%; padding:4px 8px; margin:0;">
+              <option value="5">⭐⭐⭐⭐⭐ (5)</option><option value="4">⭐⭐⭐⭐ (4)</option><option value="3">⭐⭐⭐ (3)</option><option value="2">⭐⭐ (2)</option><option value="1">⭐ (1)</option>
+            </select>
+          </div>
+          <div style="margin-bottom:6px;">
+            <label style="font-size:0.82rem; font-weight:600; display:block;">Reliability (showed up, kept their word) *</label>
+            <div style="font-size:0.75rem; color:var(--text-muted); margin-bottom:2px;">Did they show up and follow through?</div>
+            <select id="exRel_${h.match_id}" style="width:100%; padding:4px 8px; margin:0;">
+              <option value="5">⭐⭐⭐⭐⭐ (5)</option><option value="4">⭐⭐⭐⭐ (4)</option><option value="3">⭐⭐⭐ (3)</option><option value="2">⭐⭐ (2)</option><option value="1">⭐ (1)</option>
+            </select>
+          </div>
+          <input type="text" id="exReview_${h.match_id}" placeholder="Optional review..." style="margin-bottom:6px; padding:6px 10px; font-size:0.85rem;">
+          <button onclick="submitExchangeRating('${h.match_id}')" style="width:auto; padding:6px 14px; font-size:0.82rem;">Submit Rating</button>
+        </div>`;
+      }).join('');
+    } catch(e) {
+      c.innerHTML = `<p style="color:var(--danger); font-size:0.88rem;">${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  async function submitExchangeRating(matchId) {
+    const skill_rating = parseInt(document.getElementById(`exSkill_${matchId}`).value, 10);
+    const reliability_rating = parseInt(document.getElementById(`exRel_${matchId}`).value, 10);
+    const review_text = (document.getElementById(`exReview_${matchId}`).value || '').trim();
+    try {
+      const res = await fetch(`/api/exchange/${matchId}/rate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+        body: JSON.stringify({ skill_rating, reliability_rating, review_text })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to submit rating');
+      toast('⭐ Exchange rating submitted!');
+      loadCompletedExchangesForRating();
+      loadYourTrust(currentUserId);
+    } catch(err) {
+      toast('Rating error: ' + err.message);
+    }
   }
 
   async function loadPendingRequests() {
@@ -1435,7 +1580,7 @@
           <div class="flex justify-between items-center" style="margin-bottom:12px;">
             <div>
               <h3 style="margin:0; font-size:1.1rem; color: var(--text-muted);">${m.name} <span style="font-size:0.85rem; font-weight:400;">(${m.city})</span></h3>
-              <p style="margin:4px 0 0; font-size:0.85rem; color:var(--text-muted);">&#128205; ${m.distance.toFixed(1)} km &nbsp;|&nbsp; &#128302; Trust: ${m.trust_score}/5</p>
+              <p style="margin:4px 0 0; font-size:0.85rem; color:var(--text-muted);">&#128205; ${m.distance.toFixed(1)} km &nbsp;|&nbsp; &#128302; ${formatSplitTrustHtml(m)}</p>
             </div>
             <div class="match-score" style="font-size: 1.1rem; padding: 4px 10px;">${m.compatibility_score}%</div>
           </div>
@@ -1533,7 +1678,7 @@
           <td><span class="rank-badge ${rankClass}">${medal || u.rank}</span></td>
           <td style="font-weight:600;">${u.name}${u.id === currentUserId ? ' <span style="color:var(--primary);font-size:0.8rem;">(You)</span>' : ''}</td>
           <td>${u.completed_exchanges || 0}</td>
-          <td>${(u.trust_score || 0).toFixed(1)}/5</td>
+          <td>${formatSplitTrustHtml(u)}</td>
           <td>${u.badge_count || 0} &#127942;</td>
           <td style="font-weight:700; color:var(--primary);">${(u.score || 0).toFixed(1)}</td>
         </tr>`;
@@ -2848,7 +2993,7 @@ async function loadChatRooms() {
             </div>
             <h4 style="margin:0 0 6px 0; font-size:1.05rem; line-height:1.3;">${escapeHtml(ev.title)}</h4>
             <div style="font-size:0.85rem; color:var(--text-muted); margin-bottom:12px;">
-              By ${escapeHtml(ev.host.name)} (⭐ ${ev.host.trust_score.toFixed(1)}) • ${distLabel} • ${costLabel}
+              By ${escapeHtml(ev.host.name)} (${formatSplitTrustHtml(ev.host)}) • ${distLabel} • ${costLabel}
             </div>
             <div style="display:flex; justify-content:space-between; align-items:center; margin-top:auto;">
               <span style="font-size:0.8rem; color:var(--text-muted);">${ev.spots_left} spots left</span>
@@ -2929,7 +3074,7 @@ async function loadChatRooms() {
     }
 
     const hostName = (ev.host && ev.host.name) ? ev.host.name : (ev.is_host ? 'You' : 'Host');
-    const hostScore = (ev.host && ev.host.trust_score != null) ? Number(ev.host.trust_score).toFixed(1) : '0.0';
+    const hostTrustHtml = formatSplitTrustHtml(ev.host);
 
     return `
       <div class="card" style="padding:20px; display:flex; flex-direction:column; justify-content:space-between; transition:transform 0.2s;" onmouseover="this.style.transform='translateY(-2px)'" onmouseout="this.style.transform='none'">
@@ -2941,7 +3086,7 @@ async function loadChatRooms() {
           <h3 style="margin: 0 0 6px 0; font-size:1.15rem; line-height:1.3;">${escapeHtml(ev.title)}</h3>
           <div style="font-size:0.85rem; color:var(--primary); font-weight:600; margin-bottom:10px;">🎓 Skill: ${escapeHtml(ev.skill_name)}</div>
           <div style="font-size:0.85rem; color:var(--text-muted); margin-bottom:4px;">📅 ${dateFormatted} (${ev.duration_minutes}m)</div>
-          <div style="font-size:0.85rem; color:var(--text-muted); margin-bottom:16px;">👤 Host: ${escapeHtml(hostName)} (⭐ ${hostScore})</div>
+          <div style="font-size:0.85rem; color:var(--text-muted); margin-bottom:16px;">👤 Host: ${escapeHtml(hostName)} (${hostTrustHtml})</div>
         </div>
         <div style="display:flex; justify-content:space-between; align-items:center; pt:8px; border-top:1px solid var(--border);">
           <span style="font-size:0.8rem; color:var(--text-muted);">${ev.confirmed_count} Confirmed</span>
@@ -3095,7 +3240,8 @@ async function loadChatRooms() {
 
   async function submitEventRatingAction() {
     if (!activeEventDetail) return;
-    const stars = parseInt(document.getElementById('evRatingStars').value, 10);
+    const skill_rating = parseInt(document.getElementById('evRatingSkillStars').value, 10);
+    const reliability_rating = parseInt(document.getElementById('evRatingRelStars').value, 10);
     const review_text = (document.getElementById('evRatingText').value || '').trim();
 
     try {
@@ -3105,7 +3251,7 @@ async function loadChatRooms() {
           'Content-Type': 'application/json',
           'Authorization': 'Bearer ' + token
         },
-        body: JSON.stringify({ rating: stars, review_text })
+        body: JSON.stringify({ skill_rating, reliability_rating, review_text })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Failed to submit rating");
@@ -3156,7 +3302,7 @@ async function loadChatRooms() {
 
       document.getElementById('evModalTitle').textContent = ev.title;
       document.getElementById('evModalHostName').textContent = ev.host.name + (ev.is_host ? ' (You)' : '');
-      document.getElementById('evModalHostScore').textContent = `⭐ ${ev.host.trust_score.toFixed(1)} Trust Score`;
+      document.getElementById('evModalHostScore').innerHTML = formatSplitTrustHtml(ev.host);
       document.getElementById('evModalHostAvatar').textContent = ev.host.name.charAt(0).toUpperCase();
 
       const dt = new Date(ev.starts_at);

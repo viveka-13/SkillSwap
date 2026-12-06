@@ -803,15 +803,16 @@ async def get_pending_requests(user_id: str = Depends(get_current_user_id)):
 async def get_exchange_history(user_id: str = Depends(get_current_user_id)):
     """Get completed exchanges."""
     history = fetch_query(
-        """SELECT eh.id, eh.completed_at, eh.credits_transferred, m.compatibility_score, m.ai_reasoning,
-                  u1.name as user1_name, u2.name as user2_name, m.status
+        """SELECT eh.id, eh.match_id, eh.completed_at, eh.credits_transferred, m.compatibility_score, m.ai_reasoning,
+                  m.user1_id, m.user2_id, u1.name as user1_name, u2.name as user2_name, m.status,
+                  EXISTS(SELECT 1 FROM Ratings r WHERE r.exchange_id = eh.match_id AND r.reviewer_id = ?) as already_rated
            FROM ExchangeHistory eh
            JOIN Matches m ON eh.match_id = m.id
            JOIN Users u1 ON m.user1_id = u1.id
            JOIN Users u2 ON m.user2_id = u2.id
            WHERE m.user1_id = ? OR m.user2_id = ?
            ORDER BY eh.completed_at DESC""",
-        (user_id, user_id)
+        (user_id, user_id, user_id)
     )
     return {"history": history}
 

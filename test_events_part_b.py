@@ -234,10 +234,11 @@ def run_all_tests():
         # Invalid rating -> 422
         assert client.post(f"/api/events/{ev_id}/rate", headers=h_att1, json={"rating": 6}).status_code == 422
 
-        # Attended user rates 3 stars -> host trust_score should become 3.0 (1 rating of 3)
+        # Attended user rates 3 stars -> Bayesian skill_quality = (3*3.5+3)/4 = 3.38, host reliability = 3.75
         r_rate = client.post(f"/api/events/{ev_id}/rate", headers=h_att1, json={"rating": 3, "review_text": "Good session!"})
         assert r_rate.status_code == 201, f"Rate failed: {r_rate.status_code} {r_rate.text}"
-        assert r_rate.json()["host_trust_score"] == 3.0
+        assert r_rate.json()["host_skill_quality_score"] == 3.38
+        assert r_rate.json()["host_trust_score"] == round(0.5 * 3.38 + 0.5 * 3.75, 2)
 
         # Repeat rating -> 409
         assert client.post(f"/api/events/{ev_id}/rate", headers=h_att1, json={"rating": 5}).status_code == 409
