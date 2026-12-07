@@ -139,12 +139,29 @@ def _apply_split_trust_ranking(u: dict, base_score: int) -> int:
     return max(0, min(100, int(adjusted)))
 
 
+def _sanitize_reasoning(text: str, partner_first_name: str) -> str:
+    """Ensure reasoning is second-person and never leaks 'User 1' or 'User 2'."""
+    import re
+    cleaned = re.sub(r"\bUser\s*2\s*\([^)]*\)", partner_first_name, text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bUser\s*2\b", partner_first_name, cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bUser\s*1\b", "you", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
 def compatibility_scoring(state: MatchState) -> MatchState:
     groq_api_key = os.getenv("GROQ_API_KEY")
     if not groq_api_key:
         scored = []
         for u in state["matched_users"]:
-            u["compatibility_score"] = _apply_split_trust_ranking(u, 60 if u.get("valid_exchange") else 5)
+            first_name = (u.get("name") or "this member").strip().split()[0]
+            if u.get("valid_exchange"):
+                they_teach_str = ", ".join(u["skills_they_can_teach"])
+                i_help_str = ", ".join(u["skills_you_can_help_them_with"])
+                u["compatibility_score"] = _apply_split_trust_ranking(u, 60)
+                u["ai_reasoning"] = f"You'd learn {they_teach_str} from {first_name} while helping them with {i_help_str}."
+            else:
+                u["compatibility_score"] = _apply_split_trust_ranking(u, 5)
+                u["ai_reasoning"] = f"No mutual skill exchange found with {first_name} yet."
             scored.append(u)
         scored.sort(key=lambda x: x["compatibility_score"], reverse=True)
         state["scored_matches"] = scored
@@ -154,9 +171,10 @@ def compatibility_scoring(state: MatchState) -> MatchState:
     
     scored = []
     for u in state["matched_users"]:
+        partner_first_name = (u.get("name") or "this member").strip().split()[0]
         if not u.get("valid_exchange"):
             u["compatibility_score"] = 5
-            u["ai_reasoning"] = "No mutual skill exchange found between users."
+            u["ai_reasoning"] = f"No mutual skill exchange found with {partner_first_name} yet."
             scored.append(u)
             continue
             
@@ -166,26 +184,26 @@ def compatibility_scoring(state: MatchState) -> MatchState:
         rel_str = f"{u['reliability_score']:.1f}/5" if u.get("reliability_score") is not None else "New"
         
         prompt = f"""
-        User 1 needs: {they_teach_str} and offers {i_help_str}.
-        User 2 ({u['name']}) is a potential match who can teach User 1: {they_teach_str} and needs help with: {i_help_str}.
+        The logged-in user needs: {they_teach_str} and offers {i_help_str}.
+        Their potential partner, {partner_first_name}, can teach them: {they_teach_str} and needs help with: {i_help_str}.
         Distance: {u['distance']:.1f}km. Skill Quality: {skill_str}. Reliability: {rel_str}. Overall Trust: {u['trust_score']}.
         
-        Calculate a compatibility score (0-100) and provide a 1-sentence reasoning. Phrase the reasoning as a direct, second-person, headline-style insight and mention their skill quality and/or reliability where relevant.
+        Calculate a compatibility score (0-100) and write a 1-sentence reasoning addressed directly to the logged-in user in second person ("You'd...", "You can..."), referring to the partner by their first name ({partner_first_name}). NEVER say "User 1" or "User 2". Mention their skill quality and/or reliability where relevant.
         Format strictly as:
         Score: 95
-        Reason: ...
+        Reason: You'd learn ... from {partner_first_name} ...
         """
         try:
             response = llm.invoke([HumanMessage(content=prompt)])
             content = response.content
             score = 50
-            reason = "AI evaluation pending."
+            reason = f"You'd learn {they_teach_str} from {partner_first_name} while helping them with {i_help_str}."
             lines = content.strip().split('\n')
             for line in lines:
                 if line.startswith("Score:"):
                     score = int(line.split(":")[1].strip())
                 elif line.startswith("Reason:"):
-                    reason = line.split(":", 1)[1].strip()
+                    reason = _sanitize_reasoning(line.split(":", 1)[1].strip(), partner_first_name)
             
             u["compatibility_score"] = _apply_split_trust_ranking(u, score)
             u["ai_reasoning"] = reason
@@ -193,7 +211,7 @@ def compatibility_scoring(state: MatchState) -> MatchState:
             import traceback
             traceback.print_exc()
             u["compatibility_score"] = _apply_split_trust_ranking(u, 50)
-            u["ai_reasoning"] = "Fallback scoring." 
+            u["ai_reasoning"] = f"You'd learn {they_teach_str} from {partner_first_name} while helping them with {i_help_str}."
             
         scored.append(u)
         

@@ -810,7 +810,7 @@ async def get_exchange_history(user_id: str = Depends(get_current_user_id)):
            JOIN Matches m ON eh.match_id = m.id
            JOIN Users u1 ON m.user1_id = u1.id
            JOIN Users u2 ON m.user2_id = u2.id
-           WHERE m.user1_id = ? OR m.user2_id = ?
+           WHERE (m.user1_id = ? OR m.user2_id = ?) AND m.status = 'completed'
            ORDER BY eh.completed_at DESC""",
         (user_id, user_id, user_id)
     )

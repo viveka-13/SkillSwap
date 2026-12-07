@@ -11,6 +11,7 @@ Replaces the single raw star average with two explainable 0-5 scores:
 
 import uuid
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, List
 
 from agent.memory import _get_conn, fetch_query
@@ -50,10 +51,60 @@ HISTORY_CHANGE_THRESHOLD = 0.05
 HISTORY_READ_CAP = 50
 HISTORY_SELF_VIEW_LIMIT = 20
 
+# Reliability farming guard: only the first 3 completed exchanges with the same
+# partner in any rolling 30-day window carry full weight (1.0); further ones carry 0.25.
+PARTNER_FULL_WEIGHT_CAP = 3
+PARTNER_DIMINISHED_WEIGHT = 0.25
+PARTNER_ROLLING_WINDOW_DAYS = 30
+
 # Matchmaking ranking constants for split trust
 LOW_RELIABILITY_THRESHOLD = 2.5
 LOW_RELIABILITY_MIN_COUNT = 3
 LOW_RELIABILITY_PENALTY = 15
+
+
+def _parse_ts(ts_val: Any) -> Optional[datetime]:
+    """Parse SQLite timestamp or ISO string to UTC datetime."""
+    if not ts_val:
+        return None
+    try:
+        s = str(ts_val).strip().replace("Z", "+00:00").replace(" ", "T")
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _compute_weighted_1to1_positives(rows: List[tuple]) -> tuple:
+    """
+    Given [(partner_id, timestamp_str), ...] ordered chronologically,
+    apply diminishing weight per partner pair:
+    first PARTNER_FULL_WEIGHT_CAP (3) completed exchanges with the same partner
+    within any rolling 30-day window count 1.0 each; further ones count 0.25.
+    Returns (weighted_sum, raw_count, distinct_partners).
+    """
+    partner_history: Dict[str, List[Optional[datetime]]] = {}
+    weighted_sum = 0.0
+    window = timedelta(days=PARTNER_ROLLING_WINDOW_DAYS)
+
+    for partner_id, ts_raw in rows:
+        pid = partner_id or "unknown"
+        dt = _parse_ts(ts_raw)
+        prev_list = partner_history.setdefault(pid, [])
+        if dt is None:
+            in_window = len(prev_list)
+        else:
+            in_window = sum(1 for p_dt in prev_list if p_dt is None or (dt - p_dt) <= window)
+
+        if in_window < PARTNER_FULL_WEIGHT_CAP:
+            weighted_sum += 1.0
+        else:
+            weighted_sum += PARTNER_DIMINISHED_WEIGHT
+        prev_list.append(dt)
+
+    return weighted_sum, len(rows), len(partner_history)
 
 
 def _score_changed(old_val: Optional[float], new_val: Optional[float]) -> bool:
@@ -114,12 +165,20 @@ def recompute_trust(user_id: str, reason: str = "recompute") -> Optional[Dict[st
         # ------------------------------------------------------------------
         # 2. Reliability — (a) Observed Behaviour
         # ------------------------------------------------------------------
-        # Positives: completed 1-to-1 exchanges + attended events + hosted completed events
+        # Positives: completed 1-to-1 exchanges (diminishing weight per partner pair
+        # in rolling 30 days) + attended events + hosted completed events
         c.execute(
-            "SELECT COUNT(*) FROM Matches WHERE (user1_id = ? OR user2_id = ?) AND status = 'completed'",
-            (user_id, user_id),
+            """
+            SELECT CASE WHEN user1_id = ? THEN user2_id ELSE user1_id END as partner_id,
+                   COALESCE(completed_at, created_at) as dt
+            FROM Matches
+            WHERE (user1_id = ? OR user2_id = ?) AND status = 'completed'
+            ORDER BY COALESCE(completed_at, created_at) ASC, rowid ASC
+            """,
+            (user_id, user_id, user_id),
         )
-        completed_1to1 = c.fetchone()[0] or 0
+        completed_rows = c.fetchall()
+        weighted_1to1, completed_1to1, _distinct_partners = _compute_weighted_1to1_positives(completed_rows)
 
         c.execute(
             "SELECT COUNT(*) FROM EventParticipants WHERE user_id = ? AND status = 'attended'",
@@ -133,7 +192,8 @@ def recompute_trust(user_id: str, reason: str = "recompute") -> Optional[Dict[st
         )
         hosted_completed = c.fetchone()[0] or 0
 
-        positives = completed_1to1 + attended_events + hosted_completed
+        positives = weighted_1to1 + attended_events + hosted_events_or_zero(hosted_completed) if False else (weighted_1to1 + attended_events + hosted_completed)
+        raw_positives = completed_1to1 + attended_events + hosted_completed
 
         # Negatives:
         # - Accepted/in-progress 1-to-1 exchanges cancelled or removed by THIS user
@@ -214,7 +274,7 @@ def recompute_trust(user_id: str, reason: str = "recompute") -> Optional[Dict[st
         else:
             reliability = None
 
-        reliability_event_count = positives + negatives + peer_rel_count
+        reliability_event_count = raw_positives + negatives + peer_rel_count
 
         # ------------------------------------------------------------------
         # 3. Overall Blended Score (kept in Users.trust_score)
@@ -280,13 +340,13 @@ def recompute_trust(user_id: str, reason: str = "recompute") -> Optional[Dict[st
         conn.close()
 
 
-def recompute_all() -> int:
+def recompute_all(reason: str = "recompute all") -> int:
     """Recompute split trust scores for every user in the database."""
     user_rows = fetch_query("SELECT id FROM Users")
     updated = 0
     for row in user_rows:
         try:
-            res = recompute_trust(row["id"], reason="backfill")
+            res = recompute_trust(row["id"], reason=reason)
             if res is not None:
                 updated += 1
         except Exception as e:
@@ -316,11 +376,17 @@ def get_trust_breakdown(user_id: str, viewer_id: Optional[str] = None) -> Option
     rel_count = u.get("reliability_event_count") or 0
     is_new = (skill_count + rel_count) < IS_NEW_THRESHOLD
 
-    # Compute completed vs not_completed counts for the summary
-    completed_1to1 = fetch_query(
-        "SELECT COUNT(*) as cnt FROM Matches WHERE (user1_id = ? OR user2_id = ?) AND status = 'completed'",
-        (user_id, user_id),
-    )[0]["cnt"]
+    # Compute completed vs not_completed counts + distinct partner count for the summary
+    completed_1to1_rows = fetch_query(
+        """
+        SELECT CASE WHEN user1_id = ? THEN user2_id ELSE user1_id END as partner_id
+        FROM Matches
+        WHERE (user1_id = ? OR user2_id = ?) AND status = 'completed'
+        """,
+        (user_id, user_id, user_id),
+    )
+    completed_1to1 = len(completed_1to1_rows)
+    distinct_partners = len({r["partner_id"] for r in completed_1to1_rows if r.get("partner_id")})
     attended_events = fetch_query(
         "SELECT COUNT(*) as cnt FROM EventParticipants WHERE user_id = ? AND status = 'attended'",
         (user_id,),
@@ -361,6 +427,8 @@ def get_trust_breakdown(user_id: str, viewer_id: Optional[str] = None) -> Option
             "completion": {
                 "completed": completed_total,
                 "not_completed": not_completed_total,
+                "exchanges_count": completed_1to1,
+                "distinct_people": distinct_partners,
             },
         },
         "is_new": is_new,
