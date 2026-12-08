@@ -229,6 +229,100 @@ def run_tests():
             assert "skill_quality_score" in r_lb.json()["leaderboard"][0]
         print("✓ 9. TrustHistory privacy, admin recompute-all, dashboard & leaderboard payloads verified")
 
+        # 10. Fix 1: ExchangeHistory excludes non-completed matches & rating non-completed returns 409
+        m_inprog = create_match(u_peer, u_new, status="in_progress")
+        eh_inprog_id = str(uuid.uuid4())
+        run_query("INSERT INTO ExchangeHistory (id, match_id, credits_transferred) VALUES (?, ?, 5)", (eh_inprog_id, m_inprog))
+        r_hist = client.get("/api/exchange/history", headers={"Authorization": f"Bearer {make_jwt(u_new)}"})
+        assert r_hist.status_code == 200
+        returned_match_ids = [h["match_id"] for h in r_hist.json()["history"]]
+        assert m_inprog not in returned_match_ids, "Non-completed match must not appear in /api/exchange/history"
+        r_rate_inprog = client.post(
+            f"/api/exchange/{m_inprog}/rate",
+            headers={"Authorization": f"Bearer {make_jwt(u_new)}"},
+            json={"skill_rating": 5, "reliability_rating": 5},
+        )
+        assert r_rate_inprog.status_code == 409, f"Expected 409 for rating non-completed match, got {r_rate_inprog.status_code}"
+        print("✓ 10. Non-completed ExchangeHistory row excluded & rating non-completed match returns 409")
+
+        # 11. Fix 2: Diminishing partner weight (14 with 1 partner < 14 across several partners) + recompute_all TrustHistory
+        u_farmer = create_user("Reliability Farmer")
+        u_partner_single = create_user("Single Partner")
+        for _ in range(14):
+            create_match(u_farmer, u_partner_single, status="completed")
+        res_farmer = recompute_trust(u_farmer, "farmer check")
+
+        u_diverse = create_user("Diverse Exchanger")
+        partners = [create_user(f"Partner {i}") for i in range(5)]
+        for idx in range(14):
+            create_match(u_diverse, partners[idx % 5], status="completed")
+        res_diverse = recompute_trust(u_diverse, "diverse check")
+
+        assert res_farmer["reliability_score"] < res_diverse["reliability_score"], (
+            f"Expected 14 with 1 partner ({res_farmer['reliability_score']}) < 14 across 5 partners ({res_diverse['reliability_score']})"
+        )
+        # Idempotency after diminishing weight
+        hist_f_before = fetch_query("SELECT COUNT(*) as cnt FROM TrustHistory WHERE user_id = ?", (u_farmer,))[0]["cnt"]
+        recompute_trust(u_farmer, "idempotent farmer")
+        hist_f_after = fetch_query("SELECT COUNT(*) as cnt FROM TrustHistory WHERE user_id = ?", (u_farmer,))[0]["cnt"]
+        assert hist_f_before == hist_f_after
+
+        # Breakdown includes exchanges_count and distinct_people
+        b_div = get_trust_breakdown(u_diverse, u_diverse)
+        assert b_div["reliability"]["completion"]["exchanges_count"] == 14
+        assert b_div["reliability"]["completion"]["distinct_people"] == 5
+
+        # recompute_all writes TrustHistory with clear reason when score shifts
+        u_shifted = create_user("Shifted By RecomputeAll")
+        for _ in range(6):
+            create_match(u_shifted, u_partner_single, status="completed")
+        recompute_all(reason="recompute all: diminishing partner weights")
+        th_rows = fetch_query("SELECT reason FROM TrustHistory WHERE user_id = ? ORDER BY created_at DESC LIMIT 1", (u_shifted,))
+        assert th_rows and th_rows[0]["reason"] == "recompute all: diminishing partner weights"
+        print(f"✓ 11. Diminishing partner weight: 1-partner={res_farmer['reliability_score']} < 5-partners={res_diverse['reliability_score']}; recompute_all TrustHistory logged")
+
+        # 12. Fix 3: Match reasoning uses second person + partner first name, never 'User 1' or 'User 2'
+        from agent.workflow import compatibility_scoring
+        sample_state = {
+            "user_id": u_new,
+            "needed_skill": "Python",
+            "offered_skill": "Design",
+            "lat": 12.97,
+            "lon": 77.59,
+            "user_skills_offered": ["design"],
+            "user_skills_needed": ["python"],
+            "matched_users": [{
+                "id": u_diverse,
+                "name": "Manasa Rao",
+                "city": "Bangalore",
+                "distance": 2.3,
+                "trust_score": 4.2,
+                "skill_quality_score": 4.5,
+                "reliability_score": 4.0,
+                "reliability_event_count": 14,
+                "skills_they_can_teach": ["Python"],
+                "skills_you_can_help_them_with": ["Design"],
+                "valid_exchange": True,
+            }],
+            "scored_matches": [],
+            "final_matches": [],
+        }
+        # Test both no-key fallback and mocked LLM leaking 'User 1'/'User 2'
+        with patch.dict(os.environ, {"GROQ_API_KEY": ""}, clear=False):
+            out_fb = compatibility_scoring(dict(sample_state))
+            r_fb = out_fb["scored_matches"][0]["ai_reasoning"]
+            assert "User 1" not in r_fb and "User 2" not in r_fb and "Manasa" in r_fb, f"Bad fallback reasoning: {r_fb}"
+
+        class _FakeMsg:
+            content = "Score: 92\nReason: User 1 would learn Python from User 2 (Manasa Rao)."
+        with patch.dict(os.environ, {"GROQ_API_KEY": "fake"}, clear=False):
+            with patch("agent.workflow.ChatGroq") as mock_groq:
+                mock_groq.return_value.invoke.return_value = _FakeMsg()
+                out_llm = compatibility_scoring(dict(sample_state))
+                r_llm = out_llm["scored_matches"][0]["ai_reasoning"]
+                assert "User 1" not in r_llm and "User 2" not in r_llm and "Manasa" in r_llm, f"Bad LLM reasoning: {r_llm}"
+        print("✓ 12. Match reasoning addresses user in second person with partner first name, never User 1 / User 2")
+
         print("\nALL SPLIT TRUST TESTS PASSED!")
     finally:
         cleanup()

@@ -1394,7 +1394,7 @@
           <div style="padding:12px; border:1px solid var(--border); border-radius:8px; background:var(--surface);">
             <div style="font-size:0.82rem; color:var(--text-muted);">Reliability</div>
             <div style="font-size:1.4rem; font-weight:700; color:var(--success);">${relScore}</div>
-            <div style="font-size:0.8rem; color:var(--text-muted);">based on ${data.reliability.count} signal(s) (${comp.completed} completed, ${comp.not_completed} not completed)</div>
+            <div style="font-size:0.8rem; color:var(--text-muted);">based on ${comp.exchanges_count ?? 0} exchange(s) with ${comp.distinct_people ?? 0} different people (${comp.completed} completed, ${comp.not_completed} not completed)</div>
             <div style="font-size:0.78rem; color:var(--text-muted); margin-top:4px;">60% observed completions vs cancellations/no-shows + 40% peer reliability ratings.</div>
           </div>
         </div>
@@ -1406,27 +1406,61 @@
     }
   }
 
+  let completedExchangesListCache = [];
+  let showAllCompletedExchanges = false;
+  let activeExchangeRatingId = null;
+
   async function loadCompletedExchangesForRating() {
     const c = document.getElementById('completedExchangesContainer');
     if (!c) return;
     try {
       const res = await fetch('/api/exchange/history', { headers: {'Authorization': 'Bearer ' + token} });
-      if (!res.ok) return;
       const data = await res.json();
-      const list = data.history || [];
-      if (list.length === 0) {
-        c.innerHTML = '<p style="color:var(--text-muted); font-size:0.9rem;">No completed exchanges yet.</p>';
-        return;
+      if (!res.ok) throw new Error(data.detail || 'Failed to load completed exchanges');
+      completedExchangesListCache = (data.history || []).filter(h => h.status === 'completed');
+      renderCompletedExchangesList();
+    } catch(e) {
+      c.innerHTML = `<p style="color:var(--danger); font-size:0.88rem;">${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  function toggleShowAllCompletedExchanges() {
+    showAllCompletedExchanges = !showAllCompletedExchanges;
+    renderCompletedExchangesList();
+  }
+
+  function openExchangeRateForm(matchId) {
+    activeExchangeRatingId = (activeExchangeRatingId === matchId) ? null : matchId;
+    renderCompletedExchangesList();
+  }
+
+  function renderCompletedExchangesList() {
+    const c = document.getElementById('completedExchangesContainer');
+    if (!c) return;
+    const list = completedExchangesListCache;
+    if (list.length === 0) {
+      c.innerHTML = '<p style="color:var(--text-muted); font-size:0.9rem;">No completed exchanges yet.</p>';
+      return;
+    }
+
+    const limit = showAllCompletedExchanges ? list.length : 5;
+    const visible = list.slice(0, limit);
+    const remaining = list.length - visible.length;
+
+    const rowsHtml = visible.map(h => {
+      const partnerName = (h.user1_id === currentUserId) ? h.user2_name : h.user1_name;
+      const dateStr = h.completed_at ? new Date(h.completed_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '';
+
+      if (h.already_rated) {
+        return `<div style="padding:10px 0; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center;">
+          <span><strong>${escapeHtml(partnerName)}</strong> <span style="color:var(--text-muted); font-size:0.82rem;">${dateStr}</span></span>
+          <span class="badge" style="background:#e8f5e9; color:#2e7d32;">Rated ✓</span>
+        </div>`;
       }
-      c.innerHTML = list.map(h => {
-        const partnerName = (h.user1_id === currentUserId) ? h.user2_name : h.user1_name;
-        if (h.already_rated) {
-          return `<div style="padding:10px 0; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center;">
-            <span>Exchange with <strong>${escapeHtml(partnerName)}</strong></span>
-            <span class="badge" style="background:#e8f5e9; color:#2e7d32;">Rated ✓</span>
-          </div>`;
-        }
-        return `<div style="padding:12px; border:1px solid var(--border); border-radius:8px; margin-bottom:8px;">
+
+      const isOpen = (activeExchangeRatingId === h.match_id);
+      const formHtml = isOpen ? `
+        <div style="padding:12px; border:1px solid var(--border); border-radius:8px; margin-top:8px; background:var(--surface);">
           <div style="font-weight:600; margin-bottom:8px;">Rate exchange with ${escapeHtml(partnerName)}</div>
           <div style="margin-bottom:6px;">
             <label style="font-size:0.82rem; font-weight:600; display:block;">Skill / teaching quality *</label>
@@ -1443,12 +1477,30 @@
             </select>
           </div>
           <input type="text" id="exReview_${h.match_id}" placeholder="Optional review..." style="margin-bottom:6px; padding:6px 10px; font-size:0.85rem;">
-          <button onclick="submitExchangeRating('${h.match_id}')" style="width:auto; padding:6px 14px; font-size:0.82rem;">Submit Rating</button>
-        </div>`;
-      }).join('');
-    } catch(e) {
-      c.innerHTML = `<p style="color:var(--danger); font-size:0.88rem;">${escapeHtml(e.message)}</p>`;
-    }
+          <div style="display:flex; gap:8px;">
+            <button onclick="submitExchangeRating('${h.match_id}')" style="width:auto; padding:6px 14px; font-size:0.82rem;">Submit Rating</button>
+            <button onclick="openExchangeRateForm('${h.match_id}')" style="width:auto; padding:6px 14px; font-size:0.82rem; background:var(--border); color:var(--text);">Cancel</button>
+          </div>
+        </div>` : '';
+
+      return `<div style="padding:10px 0; border-bottom:1px solid var(--border);">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span><strong>${escapeHtml(partnerName)}</strong> <span style="color:var(--text-muted); font-size:0.82rem;">${dateStr}</span></span>
+          <button onclick="openExchangeRateForm('${h.match_id}')" style="width:auto; padding:4px 12px; font-size:0.82rem;">${isOpen ? 'Close' : 'Rate'}</button>
+        </div>
+        ${formHtml}
+      </div>`;
+    }).join('');
+
+    const toggleHtml = list.length > 5
+      ? `<div style="margin-top:10px; text-align:center;">
+           <a href="javascript:void(0)" onclick="toggleShowAllCompletedExchanges()" style="font-size:0.85rem; color:var(--primary); font-weight:600; text-decoration:none;">
+             ${showAllCompletedExchanges ? 'Show fewer' : `Show ${remaining} more`}
+           </a>
+         </div>`
+      : '';
+
+    c.innerHTML = rowsHtml + toggleHtml;
   }
 
   async function submitExchangeRating(matchId) {
