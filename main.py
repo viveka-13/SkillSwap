@@ -32,6 +32,13 @@ if _TRUST_MIGRATION_JUST_RAN:
     except Exception:
         logger.exception("Startup split-trust backfill failed")
 
+# Idempotently backfill badges for users whose exchanges predate the badge system
+try:
+    from agent.gamification import backfill_all_badges
+    backfill_all_badges()
+except Exception:
+    logger.exception("Startup badge backfill failed")
+
 # Fraud detection imports (lazy to avoid circular imports at module level)
 def _get_fraud_module():
     from agent.fraud import detect_ghosting_pattern, detect_credit_cycling
@@ -444,6 +451,13 @@ async def admin_recompute_all_trust(user_id: str = Depends(get_current_user_id))
     count = recompute_all()
     return {"status": "ok", "users_recomputed": count}
 
+@app.post("/api/admin/gamification/backfill-badges")
+async def admin_backfill_badges(user_id: str = Depends(get_current_user_id)):
+    """Idempotently award earned badges to all users (same auth guard as /api/admin/fraud-flags)."""
+    from agent.gamification import backfill_all_badges
+    count = backfill_all_badges()
+    return {"status": "ok", "users_processed": count}
+
 @app.get("/api/users/{target_user_id}/trust")
 async def get_user_trust(target_user_id: str, user_id: str = Depends(get_current_user_id)):
     """Return split trust breakdown; includes TrustHistory only when viewing own profile."""
@@ -783,6 +797,47 @@ async def rate_exchange(match_id: str, req: RateExchangeRequest, user_id: str = 
     }
 
 
+def _clean_stored_match_reasoning(row: dict, viewer_id: str) -> dict:
+    """
+    If a stored match reasoning contains legacy 'User 1' / 'User 2' labels or
+    'Fallback scoring', replace it in the API response with a deterministic
+    second-person sentence without calling the LLM or rewriting DB rows.
+    """
+    reason = row.get("ai_reasoning") or ""
+    low = reason.lower()
+    if "user 1" not in low and "user 2" not in low and "fallback scoring" not in low:
+        return row
+
+    partner_id = row["user2_id"] if row.get("user1_id") == viewer_id else row.get("user1_id")
+    partner_name = (
+        row.get("acceptor_name") or row.get("user2_name")
+        if row.get("user1_id") == viewer_id
+        else (row.get("requester_name") or row.get("user1_name"))
+    ) or "your partner"
+    partner_first = partner_name.strip().split()[0]
+
+    my_off = [r["skill_name"] for r in fetch_query("SELECT skill_name FROM Skills WHERE user_id = ? AND type = 'offered'", (viewer_id,))]
+    my_need = [r["skill_name"] for r in fetch_query("SELECT skill_name FROM Skills WHERE user_id = ? AND type = 'needed'", (viewer_id,))]
+    th_off = [r["skill_name"] for r in fetch_query("SELECT skill_name FROM Skills WHERE user_id = ? AND type = 'offered'", (partner_id,))]
+    th_need = [r["skill_name"] for r in fetch_query("SELECT skill_name FROM Skills WHERE user_id = ? AND type = 'needed'", (partner_id,))]
+
+    offered_to_them = [s for s in my_off if any(s.lower() in n.lower() or n.lower() in s.lower() for n in th_need)] or my_off[:1]
+    they_teach_you = [s for s in th_off if any(s.lower() in n.lower() or n.lower() in s.lower() for n in my_need)] or th_off[:1]
+
+    dist_km = None
+    u_rows = fetch_query("SELECT id, lat, lon FROM Users WHERE id IN (?, ?)", (viewer_id, partner_id))
+    if len(u_rows) == 2:
+        u_map = {r["id"]: r for r in u_rows}
+        v_u, p_u = u_map.get(viewer_id), u_map.get(partner_id)
+        if v_u and p_u and v_u.get("lat") is not None and v_u.get("lon") is not None and p_u.get("lat") is not None and p_u.get("lon") is not None:
+            from agent.tools import haversine
+            dist_km = haversine(v_u["lat"], v_u["lon"], p_u["lat"], p_u["lon"])
+
+    from agent.workflow import build_deterministic_reasoning
+    row["ai_reasoning"] = build_deterministic_reasoning(offered_to_them, they_teach_you, dist_km, partner_first)
+    return row
+
+
 @app.get("/api/exchange/pending")
 async def get_pending_requests(user_id: str = Depends(get_current_user_id)):
     """Get pending and in_progress exchange requests for this user."""
@@ -797,7 +852,7 @@ async def get_pending_requests(user_id: str = Depends(get_current_user_id)):
            ORDER BY m.created_at DESC""",
         (user_id, user_id)
     )
-    return {"pending": pending}
+    return {"pending": [_clean_stored_match_reasoning(r, user_id) for r in pending]}
 
 @app.get("/api/exchange/history")
 async def get_exchange_history(user_id: str = Depends(get_current_user_id)):
@@ -814,7 +869,7 @@ async def get_exchange_history(user_id: str = Depends(get_current_user_id)):
            ORDER BY eh.completed_at DESC""",
         (user_id, user_id, user_id)
     )
-    return {"history": history}
+    return {"history": [_clean_stored_match_reasoning(r, user_id) for r in history]}
 
 @app.get("/api/chat/rooms")
 async def get_chat_rooms(user_id: str = Depends(get_current_user_id)):

@@ -321,7 +321,45 @@ def run_tests():
                 out_llm = compatibility_scoring(dict(sample_state))
                 r_llm = out_llm["scored_matches"][0]["ai_reasoning"]
                 assert "User 1" not in r_llm and "User 2" not in r_llm and "Manasa" in r_llm, f"Bad LLM reasoning: {r_llm}"
-        print("✓ 12. Match reasoning addresses user in second person with partner first name, never User 1 / User 2")
+
+        # Force LLM to raise -> deterministic sentence, no 'Fallback scoring', no 'User 1'/'User 2'
+        with patch.dict(os.environ, {"GROQ_API_KEY": "fake"}, clear=False):
+            with patch("agent.workflow.ChatGroq") as mock_groq:
+                mock_groq.return_value.invoke.side_effect = RuntimeError("Groq rate limit")
+                out_err = compatibility_scoring(dict(sample_state))
+                r_err = out_err["scored_matches"][0]["ai_reasoning"]
+                assert r_err == "You offer Design, which Manasa needs; they offer Python, which you need. About 2.3 km away.", f"Unexpected fallback: {r_err}"
+                assert "Fallback scoring" not in r_err and "User 1" not in r_err and "User 2" not in r_err
+        print("✓ 12. Match reasoning + LLM exception deterministic fallback verified")
+
+        # 13. Badge backfill idempotency
+        u_badge_old = create_user("PreBadge User")
+        create_match(u_badge_old, u_peer, status="completed")
+        assert fetch_query("SELECT COUNT(*) as cnt FROM UserBadges WHERE user_id = ?", (u_badge_old,))[0]["cnt"] == 0
+        r_bf1 = client.post("/api/admin/gamification/backfill-badges", headers={"Authorization": f"Bearer {make_jwt(u_badge_old)}"})
+        r_bf2 = client.post("/api/admin/gamification/backfill-badges", headers={"Authorization": f"Bearer {make_jwt(u_badge_old)}"})
+        assert r_bf1.status_code == 200 and r_bf2.status_code == 200
+        ub_rows = fetch_query(
+            "SELECT b.code FROM UserBadges ub JOIN Badges b ON ub.badge_id = b.id WHERE ub.user_id = ?",
+            (u_badge_old,),
+        )
+        assert len(ub_rows) == 1 and ub_rows[0]["code"] == "first_exchange", f"Unexpected badges: {ub_rows}"
+        print("✓ 13. Badge backfill awards First Exchange idempotently")
+
+        # 14. Stored legacy reasoning ('User 1'/'User 2'/'Fallback scoring.') cleaned on read without rewriting DB
+        m_legacy_pend = create_match(u_new, u_diverse, status="pending")
+        run_query(
+            "UPDATE Matches SET ai_reasoning = ? WHERE id = ?",
+            ("Strong bond between User 1 and User 2 (Manasa).", m_legacy_pend),
+        )
+        r_pend = client.get("/api/exchange/pending", headers={"Authorization": f"Bearer {make_jwt(u_new)}"})
+        assert r_pend.status_code == 200
+        pend_item = next(p for p in r_pend.json()["pending"] if p["id"] == m_legacy_pend)
+        assert "User 1" not in pend_item["ai_reasoning"] and "User 2" not in pend_item["ai_reasoning"]
+        # DB row must remain untouched
+        db_reason = fetch_query("SELECT ai_reasoning FROM Matches WHERE id = ?", (m_legacy_pend,))[0]["ai_reasoning"]
+        assert db_reason == "Strong bond between User 1 and User 2 (Manasa)."
+        print("✓ 14. Legacy stored match reasoning cleaned on read without modifying DB")
 
         print("\nALL SPLIT TRUST TESTS PASSED!")
     finally:

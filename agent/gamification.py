@@ -378,3 +378,18 @@ def award_event_badges(user_id: str):
         rel_cnt = u_rows[0].get("reliability_event_count") or 0
         if rel_score is not None and rel_score >= 4.5 and rel_cnt >= 5:
             _award_badge_by_code(user_id, "reliable_partner")
+
+
+def backfill_all_badges() -> int:
+    """Idempotently check and award earned badges for every user in the database."""
+    seed_badges()
+    user_rows = fetch_query("SELECT id FROM Users")
+    processed = 0
+    for row in user_rows:
+        try:
+            check_and_award_badges(row["id"])
+            award_event_badges(row["id"])
+            processed += 1
+        except Exception:
+            pass
+    return processed

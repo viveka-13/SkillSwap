@@ -1,6 +1,8 @@
 import os
+import re
 import asyncio
-from typing import TypedDict, List
+import logging
+from typing import TypedDict, List, Optional
 from langgraph.graph import StateGraph, END
 from langchain_core.messages import HumanMessage
 from langchain_groq import ChatGroq
@@ -14,6 +16,8 @@ from agent.trust import (
     LOW_RELIABILITY_MIN_COUNT,
     LOW_RELIABILITY_PENALTY,
 )
+
+logger = logging.getLogger(__name__)
 
 class MatchState(TypedDict):
     user_id: str
@@ -141,11 +145,25 @@ def _apply_split_trust_ranking(u: dict, base_score: int) -> int:
 
 def _sanitize_reasoning(text: str, partner_first_name: str) -> str:
     """Ensure reasoning is second-person and never leaks 'User 1' or 'User 2'."""
-    import re
     cleaned = re.sub(r"\bUser\s*2\s*\([^)]*\)", partner_first_name, text, flags=re.IGNORECASE)
     cleaned = re.sub(r"\bUser\s*2\b", partner_first_name, cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\bUser\s*1\b", "you", cleaned, flags=re.IGNORECASE)
     return cleaned.strip()
+
+
+def build_deterministic_reasoning(
+    offered_to_them: List[str],
+    they_teach_you: List[str],
+    distance_km: Optional[float] = None,
+    partner_first_name: str = "them",
+) -> str:
+    """Build a clear second-person reasoning sentence without calling the LLM."""
+    offer_str = ", ".join(offered_to_them) if offered_to_them else "your offered skills"
+    need_str = ", ".join(they_teach_you) if they_teach_you else "skills you want to learn"
+    dist_part = f" About {round(distance_km, 1)} km away." if distance_km is not None else ""
+    if offered_to_them and they_teach_you:
+        return f"You offer {offer_str}, which {partner_first_name} needs; they offer {need_str}, which you need.{dist_part}"
+    return f"You and {partner_first_name} can connect for a skill exchange.{dist_part}"
 
 
 def compatibility_scoring(state: MatchState) -> MatchState:
@@ -155,10 +173,13 @@ def compatibility_scoring(state: MatchState) -> MatchState:
         for u in state["matched_users"]:
             first_name = (u.get("name") or "this member").strip().split()[0]
             if u.get("valid_exchange"):
-                they_teach_str = ", ".join(u["skills_they_can_teach"])
-                i_help_str = ", ".join(u["skills_you_can_help_them_with"])
                 u["compatibility_score"] = _apply_split_trust_ranking(u, 60)
-                u["ai_reasoning"] = f"You'd learn {they_teach_str} from {first_name} while helping them with {i_help_str}."
+                u["ai_reasoning"] = build_deterministic_reasoning(
+                    u.get("skills_you_can_help_them_with", []),
+                    u.get("skills_they_can_teach", []),
+                    u.get("distance"),
+                    first_name,
+                )
             else:
                 u["compatibility_score"] = _apply_split_trust_ranking(u, 5)
                 u["ai_reasoning"] = f"No mutual skill exchange found with {first_name} yet."
@@ -178,8 +199,10 @@ def compatibility_scoring(state: MatchState) -> MatchState:
             scored.append(u)
             continue
             
-        they_teach_str = ", ".join(u["skills_they_can_teach"])
-        i_help_str = ", ".join(u["skills_you_can_help_them_with"])
+        they_teach_list = u.get("skills_they_can_teach", [])
+        i_help_list = u.get("skills_you_can_help_them_with", [])
+        they_teach_str = ", ".join(they_teach_list)
+        i_help_str = ", ".join(i_help_list)
         skill_str = f"{u['skill_quality_score']:.1f}/5" if u.get("skill_quality_score") is not None else "New"
         rel_str = f"{u['reliability_score']:.1f}/5" if u.get("reliability_score") is not None else "New"
         
@@ -193,25 +216,30 @@ def compatibility_scoring(state: MatchState) -> MatchState:
         Score: 95
         Reason: You'd learn ... from {partner_first_name} ...
         """
+        fallback_reason = build_deterministic_reasoning(
+            i_help_list, they_teach_list, u.get("distance"), partner_first_name
+        )
         try:
             response = llm.invoke([HumanMessage(content=prompt)])
-            content = response.content
+            content = response.content or ""
             score = 50
-            reason = f"You'd learn {they_teach_str} from {partner_first_name} while helping them with {i_help_str}."
-            lines = content.strip().split('\n')
-            for line in lines:
+            reason = fallback_reason
+            for line in content.strip().split('\n'):
                 if line.startswith("Score:"):
-                    score = int(line.split(":")[1].strip())
+                    m_num = re.search(r"\d+", line.split(":", 1)[1])
+                    if m_num:
+                        score = max(0, min(100, int(m_num.group())))
                 elif line.startswith("Reason:"):
-                    reason = _sanitize_reasoning(line.split(":", 1)[1].strip(), partner_first_name)
+                    parsed = _sanitize_reasoning(line.split(":", 1)[1].strip(), partner_first_name)
+                    if parsed:
+                        reason = parsed
             
             u["compatibility_score"] = _apply_split_trust_ranking(u, score)
             u["ai_reasoning"] = reason
         except Exception as e:
-            import traceback
-            traceback.print_exc()
+            logger.exception("LLM compatibility scoring failed for partner %s: %s", partner_first_name, e)
             u["compatibility_score"] = _apply_split_trust_ranking(u, 50)
-            u["ai_reasoning"] = f"You'd learn {they_teach_str} from {partner_first_name} while helping them with {i_help_str}."
+            u["ai_reasoning"] = fallback_reason
             
         scored.append(u)
         

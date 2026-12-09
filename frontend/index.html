@@ -1369,9 +1369,15 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Failed to load trust breakdown');
 
-      const sqScore = data.skill_quality.score != null ? Number(data.skill_quality.score).toFixed(1) + '/5' : 'New';
-      const relScore = data.reliability.score != null ? Number(data.reliability.score).toFixed(1) + '/5' : 'New';
+      const newChip = '<span class="badge" style="background:#e3f2fd; color:#1565c0; font-size:0.72rem;">New</span>';
+      const sqHeaderChip = (data.is_new && data.skill_quality.score != null) ? newChip : '';
+      const sqDisplay = data.skill_quality.score != null ? `${Number(data.skill_quality.score).toFixed(1)}/5` : newChip;
+      const relScore = data.reliability.score != null ? Number(data.reliability.score).toFixed(1) + '/5' : newChip;
       const comp = data.reliability.completion || { completed: 0, not_completed: 0 };
+      const totalSignals = (comp.completed || 0) + (comp.not_completed || 0);
+      const peopleCount = comp.distinct_people ?? 0;
+      const signalLabel = totalSignals === 1 ? '1 exchange or event' : `${totalSignals} exchanges and events`;
+      const peopleLabel = peopleCount === 1 ? '1 person' : `${peopleCount} different people`;
       const hist = data.history || [];
 
       const histHtml = hist.length === 0
@@ -1386,15 +1392,15 @@
       box.innerHTML = `
         <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:12px; margin-bottom:12px;">
           <div style="padding:12px; border:1px solid var(--border); border-radius:8px; background:var(--surface);">
-            <div style="font-size:0.82rem; color:var(--text-muted);">Skill Quality ${data.is_new ? '<span class="badge" style="background:#e3f2fd; color:#1565c0; font-size:0.72rem;">New</span>' : ''}</div>
-            <div style="font-size:1.4rem; font-weight:700; color:var(--primary);">${sqScore}</div>
+            <div style="font-size:0.82rem; color:var(--text-muted);">Skill Quality ${sqHeaderChip}</div>
+            <div style="font-size:1.4rem; font-weight:700; color:var(--primary);">${sqDisplay}</div>
             <div style="font-size:0.8rem; color:var(--text-muted);">based on ${data.skill_quality.count} rating(s)</div>
             <div style="font-size:0.78rem; color:var(--text-muted); margin-top:4px;">Bayesian average of peer teaching/skill ratings (pulled toward 3.5 until 3+ reviews).</div>
           </div>
           <div style="padding:12px; border:1px solid var(--border); border-radius:8px; background:var(--surface);">
             <div style="font-size:0.82rem; color:var(--text-muted);">Reliability</div>
             <div style="font-size:1.4rem; font-weight:700; color:var(--success);">${relScore}</div>
-            <div style="font-size:0.8rem; color:var(--text-muted);">based on ${comp.exchanges_count ?? 0} exchange(s) with ${comp.distinct_people ?? 0} different people (${comp.completed} completed, ${comp.not_completed} not completed)</div>
+            <div style="font-size:0.8rem; color:var(--text-muted);">based on ${signalLabel} with ${peopleLabel} (${comp.completed} completed, ${comp.not_completed} not completed)</div>
             <div style="font-size:0.78rem; color:var(--text-muted); margin-top:4px;">60% observed completions vs cancellations/no-shows + 40% peer reliability ratings.</div>
           </div>
         </div>
