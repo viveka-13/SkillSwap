@@ -16,6 +16,7 @@ from typing import Optional, List, Dict, Any
 from fastapi import HTTPException
 
 from agent.memory import SQLITE_PATH, _get_conn, fetch_query, run_query
+from agent.distance import format_distance
 from agent.tools import haversine, chat_moderation
 
 logger = logging.getLogger(__name__)
@@ -631,7 +632,7 @@ def get_recommended_events(user_id: str, limit: int = 10) -> List[Dict[str, Any]
         if matched_skill:
             reason = f"Matches a skill you want to learn: {matched_skill.title()}"
         elif dist is not None and dist <= 50:
-            reason = f"Upcoming event near you (📍 {dist} km away)"
+            reason = f"Upcoming event near you (📍 {format_distance(dist)} away)"
         else:
             reason = "Upcoming event"
 

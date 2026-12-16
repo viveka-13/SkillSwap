@@ -1337,6 +1337,23 @@
     return `Skill ${sq} · Reliable ${rel}`;
   }
 
+  const REMOTE_DISTANCE_THRESHOLD_KM = 100;
+  const DISTANCE_DECIMAL_THRESHOLD_KM = 10;
+  const REMOTE_DISTANCE_LABEL = 'Remote (online only)';
+
+  function formatDistanceKm(distanceKm) {
+    if (distanceKm > REMOTE_DISTANCE_THRESHOLD_KM) return REMOTE_DISTANCE_LABEL;
+    const decimals = distanceKm < DISTANCE_DECIMAL_THRESHOLD_KM ? 1 : 0;
+    return `${Number(distanceKm).toFixed(decimals)} km`;
+  }
+
+  function formatReasoningDistance(reasoning) {
+    return reasoning.replace(/\bAbout\s+([\d,]+(?:\.\d+)?)\s*km\s+away\.?/gi, (_, rawKm) => {
+      const label = formatDistanceKm(Number(rawKm.replace(/,/g, '')));
+      return label === REMOTE_DISTANCE_LABEL ? `${label}.` : `About ${label} away.`;
+    });
+  }
+
   async function loadDashboard() {
     const res = await fetch('/api/dashboard', { headers: {'Authorization': 'Bearer ' + token} });
     if (!res.ok) return logout();
@@ -1571,7 +1588,7 @@
           <div><strong>${otherName}</strong> (${p.status === 'pending' ? 'Request pending' : 'In Progress'}) <span class="badge badge-success">${p.compatibility_score}%</span></div>
           ${actionHtml}
         </div>
-        <div class="ai-reasoning">🤖 ${p.ai_reasoning}</div>
+        <div class="ai-reasoning">🤖 ${formatReasoningDistance(p.ai_reasoning || '')}</div>
       </div>
       `;
     }).join('');
@@ -1631,14 +1648,14 @@
           <!-- AI Match Insight (Primary Element) -->
           <div style="margin-bottom:16px; padding-bottom:16px; border-bottom: 1px solid var(--border);">
             <div style="font-size: 0.8rem; font-weight: 700; color: var(--primary); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 6px;">&#10024; AI Match Insight</div>
-            <div style="font-size: 1.25rem; font-weight: 600; color: var(--text); line-height: 1.4;">${m.ai_reasoning}</div>
+            <div style="font-size: 1.25rem; font-weight: 600; color: var(--text); line-height: 1.4;">${formatReasoningDistance(m.ai_reasoning || '')}</div>
           </div>
 
           <!-- Profile Metadata (Secondary Element) -->
           <div class="flex justify-between items-center" style="margin-bottom:12px;">
             <div>
               <h3 style="margin:0; font-size:1.1rem; color: var(--text-muted);">${m.name} <span style="font-size:0.85rem; font-weight:400;">(${m.city})</span></h3>
-              <p style="margin:4px 0 0; font-size:0.85rem; color:var(--text-muted);">&#128205; ${m.distance.toFixed(1)} km &nbsp;|&nbsp; &#128302; ${formatSplitTrustHtml(m)}</p>
+              <p style="margin:4px 0 0; font-size:0.85rem; color:var(--text-muted);">&#128205; ${formatDistanceKm(m.distance)} &nbsp;|&nbsp; &#128302; ${formatSplitTrustHtml(m)}</p>
             </div>
             <div class="match-score" style="font-size: 1.1rem; padding: 4px 10px;">${m.compatibility_score}%</div>
           </div>
@@ -3043,7 +3060,7 @@ async function loadChatRooms() {
       container.innerHTML = recs.slice(0, 3).map(ev => {
         const isFree = (ev.credit_cost === 0);
         const costLabel = isFree ? '<span style="color:var(--success); font-weight:600;">Free</span>' : `🪙 ${ev.credit_cost} cr`;
-        const distLabel = ev.mode === 'online' ? '🌐 Online' : (ev.distance_km != null ? `📍 ${ev.distance_km} km` : '📍 In-Person');
+        const distLabel = ev.mode === 'online' ? '🌐 Online' : (ev.distance_km != null ? `📍 ${formatDistanceKm(ev.distance_km)}` : '📍 In-Person');
         return `
           <div class="card" style="padding:16px; border:1px solid var(--border); display:flex; flex-direction:column; justify-content:space-between; position:relative; overflow:hidden;">
             <div style="background:var(--yellow-soft); color:var(--primary); font-size:0.75rem; font-weight:bold; padding:4px 8px; border-radius:6px; margin-bottom:8px; display:inline-block; align-self:flex-start;">
@@ -3098,7 +3115,7 @@ async function loadChatRooms() {
   function renderEventCard(ev) {
     const isFree = (ev.credit_cost === 0);
     const costBadge = isFree ? '<span class="badge" style="background:#e8f5e9; color:#2e7d32; font-weight:bold;">Free</span>' : `<span class="badge" style="background:rgba(184,134,11,0.15); color:var(--primary); font-weight:bold;">🪙 ${ev.credit_cost} credits</span>`;
-    const modeBadge = ev.mode === 'online' ? '<span class="badge" style="background:#e3f2fd; color:#1565c0;">🌐 Online</span>' : `<span class="badge" style="background:#fff3e0; color:#e65100;">📍 In-Person${ev.distance_km != null ? ' (' + ev.distance_km + ' km)' : ''}</span>`;
+    const modeBadge = ev.mode === 'online' ? '<span class="badge" style="background:#e3f2fd; color:#1565c0;">🌐 Online</span>' : `<span class="badge" style="background:#fff3e0; color:#e65100;">📍 In-Person${ev.distance_km != null ? ' (' + formatDistanceKm(ev.distance_km) + ')' : ''}</span>`;
     const dt = new Date(ev.starts_at);
     const dateFormatted = dt.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
@@ -3335,7 +3352,7 @@ async function loadChatRooms() {
       activeEventDetail = ev;
 
       // Badges
-      document.getElementById('evModalModeBadge').textContent = (ev.mode === 'online') ? '🌐 Online' : ('📍 In-Person' + (ev.distance_km != null ? ` (${ev.distance_km} km)` : ''));
+      document.getElementById('evModalModeBadge').textContent = (ev.mode === 'online') ? '🌐 Online' : ('📍 In-Person' + (ev.distance_km != null ? ` (${formatDistanceKm(ev.distance_km)})` : ''));
       document.getElementById('evModalLevelBadge').textContent = 'Level: ' + (ev.level || 'All');
       document.getElementById('evModalCostBadge').textContent = (ev.credit_cost === 0) ? 'Free' : `🪙 ${ev.credit_cost} credits`;
 

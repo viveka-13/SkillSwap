@@ -6,6 +6,7 @@ from typing import TypedDict, List, Optional
 from langgraph.graph import StateGraph, END
 from langchain_core.messages import HumanMessage
 from langchain_groq import ChatGroq
+from agent.distance import REMOTE_DISTANCE_LABEL, format_distance
 from agent.tools import match_skills, calculate_distance, check_wallet
 from agent.memory import fetch_query, run_query
 from agent.trust import (
@@ -160,7 +161,15 @@ def build_deterministic_reasoning(
     """Build a clear second-person reasoning sentence without calling the LLM."""
     offer_str = ", ".join(offered_to_them) if offered_to_them else "your offered skills"
     need_str = ", ".join(they_teach_you) if they_teach_you else "skills you want to learn"
-    dist_part = f" About {round(distance_km, 1)} km away." if distance_km is not None else ""
+    if distance_km is None:
+        dist_part = ""
+    else:
+        distance_label = format_distance(distance_km)
+        dist_part = (
+            f" {distance_label}."
+            if distance_label == REMOTE_DISTANCE_LABEL
+            else f" About {distance_label} away."
+        )
     if offered_to_them and they_teach_you:
         return f"You offer {offer_str}, which {partner_first_name} needs; they offer {need_str}, which you need.{dist_part}"
     return f"You and {partner_first_name} can connect for a skill exchange.{dist_part}"
