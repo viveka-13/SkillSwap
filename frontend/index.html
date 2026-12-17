@@ -1344,7 +1344,9 @@
   function formatDistanceKm(distanceKm) {
     if (distanceKm > REMOTE_DISTANCE_THRESHOLD_KM) return REMOTE_DISTANCE_LABEL;
     const decimals = distanceKm < DISTANCE_DECIMAL_THRESHOLD_KM ? 1 : 0;
-    return `${Number(distanceKm).toFixed(decimals)} km`;
+    const scale = decimals ? 10 : 1;
+    const roundedDistanceKm = Math.floor(Number(distanceKm) * scale + 0.5) / scale;
+    return `${roundedDistanceKm.toFixed(decimals)} km`;
   }
 
   function formatReasoningDistance(reasoning) {
