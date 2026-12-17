@@ -17,6 +17,7 @@ from fastapi import HTTPException
 
 from agent.memory import SQLITE_PATH, _get_conn, fetch_query, run_query
 from agent.distance import format_distance
+from agent.location import INVALID_LOCATION_MESSAGE, is_valid_location
 from agent.tools import haversine, chat_moderation
 
 logger = logging.getLogger(__name__)
@@ -215,11 +216,11 @@ def create_event(host_id: str, data: dict) -> dict:
 
     # In-person mode coordinate resolution
     if mode == "in_person":
-        if lat is None or lon is None:
+        if lat is None and lon is None:
             lat = host.get("lat")
             lon = host.get("lon")
-        if lat is None or lon is None:
-            raise HTTPException(status_code=422, detail="In-person events require latitude and longitude coordinates. Please provide them or set your profile location.")
+        if not is_valid_location(lat, lon):
+            raise HTTPException(status_code=422, detail=INVALID_LOCATION_MESSAGE)
         if not city:
             city = host.get("city")
     else:
@@ -527,8 +528,10 @@ def get_events(
 
         # Distance calculation
         distance_km = None
-        if ev.get("mode") == "in_person" and user_lat is not None and user_lon is not None and ev.get("lat") is not None and ev.get("lon") is not None:
-            distance_km = round(haversine(user_lat, user_lon, ev["lat"], ev["lon"]), 2)
+        if ev.get("mode") == "in_person":
+            raw_distance_km = haversine(user_lat, user_lon, ev.get("lat"), ev.get("lon"))
+            if raw_distance_km is not None:
+                distance_km = round(raw_distance_km, 2)
 
         if max_km is not None and ev.get("mode") == "in_person":
             if distance_km is None or distance_km > max_km:
@@ -710,8 +713,15 @@ def get_event_detail(event_id: str, user_id: str) -> Dict[str, Any]:
     # Distance calculation
     user = get_user_profile(user_id)
     distance_km = None
-    if ev.get("mode") == "in_person" and user and user.get("lat") is not None and user.get("lon") is not None and ev.get("lat") is not None and ev.get("lon") is not None:
-        distance_km = round(haversine(user["lat"], user["lon"], ev["lat"], ev["lon"]), 2)
+    if ev.get("mode") == "in_person":
+        raw_distance_km = haversine(
+            user.get("lat") if user else None,
+            user.get("lon") if user else None,
+            ev.get("lat"),
+            ev.get("lon"),
+        )
+        if raw_distance_km is not None:
+            distance_km = round(raw_distance_km, 2)
 
     # Check if user already rated
     my_rating_row = fetch_query(

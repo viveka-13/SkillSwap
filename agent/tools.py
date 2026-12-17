@@ -2,10 +2,16 @@ from langchain.tools import tool
 from agent.memory import skills_collection, profiles_collection, run_query, fetch_query
 import math
 import os
+from typing import Optional
+from agent.location import is_valid_location
 from langchain_core.messages import HumanMessage
 from langchain_groq import ChatGroq
 
 def haversine(lat1, lon1, lat2, lon2):
+    if not all(is_valid_location(lat, lon) for lat, lon in ((lat1, lon1), (lat2, lon2))):
+        return None
+
+    lat1, lon1, lat2, lon2 = map(float, (lat1, lon1, lat2, lon2))
     R = 6371  # km
     dlat = math.radians(lat2 - lat1)
     dlon = math.radians(lon2 - lon1)
@@ -14,7 +20,7 @@ def haversine(lat1, lon1, lat2, lon2):
     return R * c
 
 @tool
-def calculate_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+def calculate_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> Optional[float]:
     """Calculates the distance in KM between two latitude/longitude points."""
     return haversine(lat1, lon1, lat2, lon2)
 

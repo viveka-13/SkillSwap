@@ -18,6 +18,7 @@ import jwt
 import bcrypt
 
 from agent.workflow import run_matchmaking
+from agent.location import INVALID_LOCATION_MESSAGE, is_valid_location
 from agent.push import send_push_to_user
 from agent.memory import run_query, fetch_query, skills_collection, _TRUST_MIGRATION_JUST_RAN
 
@@ -292,6 +293,8 @@ async def register(user: UserRegister):
     # Basic validation
     if not user.email or not user.password:
         raise HTTPException(status_code=400, detail="Email and password are required")
+    if not is_valid_location(user.lat, user.lon):
+        raise HTTPException(status_code=422, detail=INVALID_LOCATION_MESSAGE)
 
     email = user.email.strip().lower()
     hashed_pwd = hash_password(user.password)
@@ -1646,6 +1649,8 @@ class RateEventRequest(BaseModel):
 
 @app.post("/api/events", status_code=201)
 async def api_create_event(req: CreateEventRequest, user_id: str = Depends(get_current_user_id)):
+    if (req.lat is not None or req.lon is not None) and not is_valid_location(req.lat, req.lon):
+        raise HTTPException(status_code=422, detail=INVALID_LOCATION_MESSAGE)
     from agent.events import create_event
     return create_event(user_id, req.dict())
 

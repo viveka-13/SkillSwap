@@ -7,6 +7,7 @@ from langgraph.graph import StateGraph, END
 from langchain_core.messages import HumanMessage
 from langchain_groq import ChatGroq
 from agent.distance import REMOTE_DISTANCE_LABEL, format_distance
+from agent.location import is_valid_location
 from agent.tools import match_skills, calculate_distance, check_wallet
 from agent.memory import fetch_query, run_query
 from agent.trust import (
@@ -24,8 +25,8 @@ class MatchState(TypedDict):
     user_id: str
     needed_skill: str
     offered_skill: str
-    lat: float
-    lon: float
+    lat: Optional[float]
+    lon: Optional[float]
     user_skills_offered: List[str]
     user_skills_needed: List[str]
     matched_users: List[dict]
@@ -36,8 +37,8 @@ def fetch_user_profile(state: MatchState) -> MatchState:
     user_id = state["user_id"]
     rows = fetch_query("SELECT * FROM Users WHERE id = ?", (user_id,))
     if rows:
-        state["lat"] = rows[0]["lat"] or 0.0
-        state["lon"] = rows[0]["lon"] or 0.0
+        state["lat"] = rows[0]["lat"]
+        state["lon"] = rows[0]["lon"]
         
     offered_rows = fetch_query("SELECT skill_name FROM Skills WHERE user_id = ? AND type = 'offered'", (user_id,))
     needed_rows = fetch_query("SELECT skill_name FROM Skills WHERE user_id = ? AND type = 'needed'", (user_id,))
@@ -72,7 +73,9 @@ def semantic_matching(state: MatchState) -> MatchState:
             sc = u.get("skill_rating_count") or 0
             rc = u.get("reliability_event_count") or 0
             u["is_new"] = (sc + rc) < IS_NEW_THRESHOLD
-            dist = calculate_distance.invoke({"lat1": state["lat"], "lon1": state["lon"], "lat2": u["lat"], "lon2": u["lon"]})
+            dist = None
+            if is_valid_location(state["lat"], state["lon"]) and is_valid_location(u["lat"], u["lon"]):
+                dist = calculate_distance.invoke({"lat1": state["lat"], "lon1": state["lon"], "lat2": u["lat"], "lon2": u["lon"]})
             u["distance"] = dist
             matched_users.append(u)
     
@@ -162,7 +165,7 @@ def build_deterministic_reasoning(
     offer_str = ", ".join(offered_to_them) if offered_to_them else "your offered skills"
     need_str = ", ".join(they_teach_you) if they_teach_you else "skills you want to learn"
     if distance_km is None:
-        dist_part = ""
+        dist_part = " Distance unknown."
     else:
         distance_label = format_distance(distance_km)
         dist_part = (
@@ -218,7 +221,7 @@ def compatibility_scoring(state: MatchState) -> MatchState:
         prompt = f"""
         The logged-in user needs: {they_teach_str} and offers {i_help_str}.
         Their potential partner, {partner_first_name}, can teach them: {they_teach_str} and needs help with: {i_help_str}.
-        Distance: {u['distance']:.1f}km. Skill Quality: {skill_str}. Reliability: {rel_str}. Overall Trust: {u['trust_score']}.
+        Distance: {format_distance(u['distance']) if u.get('distance') is not None else 'Distance unknown'}. Skill Quality: {skill_str}. Reliability: {rel_str}. Overall Trust: {u['trust_score']}.
         
         Calculate a compatibility score (0-100) and write a 1-sentence reasoning addressed directly to the logged-in user in second person ("You'd...", "You can..."), referring to the partner by their first name ({partner_first_name}). NEVER say "User 1" or "User 2". Mention their skill quality and/or reliability where relevant.
         Format strictly as:
@@ -284,8 +287,8 @@ async def run_matchmaking(user_id: str, needed_skill: str, offered_skill: str):
         "user_id": user_id,
         "needed_skill": needed_skill,
         "offered_skill": offered_skill,
-        "lat": 0.0,
-        "lon": 0.0,
+        "lat": None,
+        "lon": None,
         "user_skills_offered": [],
         "user_skills_needed": [],
         "matched_users": [],

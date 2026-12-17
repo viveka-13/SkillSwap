@@ -487,8 +487,8 @@
           <input type="password" id="regPwd" placeholder="Create password">
           <input type="text" id="regCity" placeholder="Your City (e.g. Hyderabad)">
           <div class="flex gap-4">
-            <input type="number" id="regLat" placeholder="Latitude" step="any">
-            <input type="number" id="regLon" placeholder="Longitude" step="any">
+            <input type="number" id="regLat" placeholder="Latitude (-90 to 90)" min="-90" max="90" step="any" required>
+            <input type="number" id="regLon" placeholder="Longitude (-180 to 180)" min="-180" max="180" step="any" required>
           </div>
           <select id="regLang">
             <option value="English">🌐 Preferred Language: English</option>
@@ -1290,13 +1290,22 @@
       alert("Please add at least one skill you offer or need."); return;
     }
 
+    const latValue = document.getElementById('regLat').value.trim();
+    const lonValue = document.getElementById('regLon').value.trim();
+    const lat = Number(latValue);
+    const lon = Number(lonValue);
+    if (!latValue || !lonValue || !Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180 || (lat === 0 && lon === 0)) {
+      alert("Location looks invalid. Please allow location access or choose your city.");
+      return;
+    }
+
     const data = {
       name: document.getElementById('regName').value.trim(),
       email: emailStr,
       password: pwdStr,
       city: document.getElementById('regCity').value.trim(),
-      lat: parseFloat(document.getElementById('regLat').value || 0),
-      lon: parseFloat(document.getElementById('regLon').value || 0),
+      lat,
+      lon,
       bio: "Ready to swap skills.",
       skills_offered: confirmedSkills.offered,
       offered_level: confirmedSkills.offered[0]?.level || "beginner",
@@ -1340,6 +1349,7 @@
   const REMOTE_DISTANCE_THRESHOLD_KM = 100;
   const DISTANCE_DECIMAL_THRESHOLD_KM = 10;
   const REMOTE_DISTANCE_LABEL = 'Remote (online only)';
+  const DISTANCE_UNKNOWN_LABEL = 'Distance unknown';
 
   function formatDistanceKm(distanceKm) {
     if (distanceKm > REMOTE_DISTANCE_THRESHOLD_KM) return REMOTE_DISTANCE_LABEL;
@@ -1657,7 +1667,7 @@
           <div class="flex justify-between items-center" style="margin-bottom:12px;">
             <div>
               <h3 style="margin:0; font-size:1.1rem; color: var(--text-muted);">${m.name} <span style="font-size:0.85rem; font-weight:400;">(${m.city})</span></h3>
-              <p style="margin:4px 0 0; font-size:0.85rem; color:var(--text-muted);">&#128205; ${formatDistanceKm(m.distance)} &nbsp;|&nbsp; &#128302; ${formatSplitTrustHtml(m)}</p>
+              <p style="margin:4px 0 0; font-size:0.85rem; color:var(--text-muted);">&#128205; ${m.distance == null ? DISTANCE_UNKNOWN_LABEL : formatDistanceKm(m.distance)} &nbsp;|&nbsp; &#128302; ${formatSplitTrustHtml(m)}</p>
             </div>
             <div class="match-score" style="font-size: 1.1rem; padding: 4px 10px;">${m.compatibility_score}%</div>
           </div>
@@ -3062,7 +3072,7 @@ async function loadChatRooms() {
       container.innerHTML = recs.slice(0, 3).map(ev => {
         const isFree = (ev.credit_cost === 0);
         const costLabel = isFree ? '<span style="color:var(--success); font-weight:600;">Free</span>' : `🪙 ${ev.credit_cost} cr`;
-        const distLabel = ev.mode === 'online' ? '🌐 Online' : (ev.distance_km != null ? `📍 ${formatDistanceKm(ev.distance_km)}` : '📍 In-Person');
+        const distLabel = ev.mode === 'online' ? '🌐 Online' : (ev.distance_km != null ? `📍 ${formatDistanceKm(ev.distance_km)}` : `📍 ${DISTANCE_UNKNOWN_LABEL}`);
         return `
           <div class="card" style="padding:16px; border:1px solid var(--border); display:flex; flex-direction:column; justify-content:space-between; position:relative; overflow:hidden;">
             <div style="background:var(--yellow-soft); color:var(--primary); font-size:0.75rem; font-weight:bold; padding:4px 8px; border-radius:6px; margin-bottom:8px; display:inline-block; align-self:flex-start;">
@@ -3117,7 +3127,7 @@ async function loadChatRooms() {
   function renderEventCard(ev) {
     const isFree = (ev.credit_cost === 0);
     const costBadge = isFree ? '<span class="badge" style="background:#e8f5e9; color:#2e7d32; font-weight:bold;">Free</span>' : `<span class="badge" style="background:rgba(184,134,11,0.15); color:var(--primary); font-weight:bold;">🪙 ${ev.credit_cost} credits</span>`;
-    const modeBadge = ev.mode === 'online' ? '<span class="badge" style="background:#e3f2fd; color:#1565c0;">🌐 Online</span>' : `<span class="badge" style="background:#fff3e0; color:#e65100;">📍 In-Person${ev.distance_km != null ? ' (' + formatDistanceKm(ev.distance_km) + ')' : ''}</span>`;
+    const modeBadge = ev.mode === 'online' ? '<span class="badge" style="background:#e3f2fd; color:#1565c0;">🌐 Online</span>' : `<span class="badge" style="background:#fff3e0; color:#e65100;">📍 In-Person (${ev.distance_km != null ? formatDistanceKm(ev.distance_km) : DISTANCE_UNKNOWN_LABEL})</span>`;
     const dt = new Date(ev.starts_at);
     const dateFormatted = dt.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
@@ -3354,7 +3364,7 @@ async function loadChatRooms() {
       activeEventDetail = ev;
 
       // Badges
-      document.getElementById('evModalModeBadge').textContent = (ev.mode === 'online') ? '🌐 Online' : ('📍 In-Person' + (ev.distance_km != null ? ` (${formatDistanceKm(ev.distance_km)})` : ''));
+      document.getElementById('evModalModeBadge').textContent = (ev.mode === 'online') ? '🌐 Online' : (`📍 In-Person (${ev.distance_km != null ? formatDistanceKm(ev.distance_km) : DISTANCE_UNKNOWN_LABEL})`);
       document.getElementById('evModalLevelBadge').textContent = 'Level: ' + (ev.level || 'All');
       document.getElementById('evModalCostBadge').textContent = (ev.credit_cost === 0) ? 'Free' : `🪙 ${ev.credit_cost} credits`;
 
