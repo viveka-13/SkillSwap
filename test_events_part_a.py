@@ -6,6 +6,8 @@ import os
 sys.path.insert(0, r'c:\Users\Renta\OneDrive\Documents\projects\skillswap')
 os.chdir(r'c:\Users\Renta\OneDrive\Documents\projects\skillswap')
 
+import test_support  # noqa: F401
+
 import uuid
 import time
 import threading

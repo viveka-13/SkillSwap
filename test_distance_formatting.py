@@ -1,5 +1,6 @@
 import unittest
 
+import test_support  # noqa: F401
 from agent.distance import REMOTE_DISTANCE_LABEL, format_distance
 
 

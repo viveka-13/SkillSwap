@@ -2,8 +2,14 @@ import sqlite3
 import os
 import chromadb
 
-SQLITE_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "hyperlocal.db")
-CHROMA_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "chroma_db")
+DEFAULT_SQLITE_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data", "hyperlocal.db"))
+DEFAULT_CHROMA_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data", "chroma_db"))
+SQLITE_PATH = os.path.abspath(os.environ.get("SKILLSWAP_SQLITE_PATH", DEFAULT_SQLITE_PATH))
+CHROMA_PATH = os.path.abspath(os.environ.get("SKILLSWAP_CHROMA_PATH", DEFAULT_CHROMA_PATH))
+
+if os.environ.get("SKILLSWAP_TEST_MODE") == "1":
+    if SQLITE_PATH == DEFAULT_SQLITE_PATH or CHROMA_PATH == DEFAULT_CHROMA_PATH:
+        raise RuntimeError("Tests must use temporary SQLite and Chroma paths, never live data.")
 
 os.makedirs(os.path.dirname(SQLITE_PATH), exist_ok=True)
 

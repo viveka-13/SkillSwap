@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
+import test_support  # noqa: F401
 from agent.events import create_event, get_events
 from agent.location import INVALID_LOCATION_MESSAGE, is_valid_location
 from agent.tools import haversine

@@ -13,6 +13,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import test_support  # noqa: F401
+
 from fastapi.testclient import TestClient
 from main import app
 from agent.memory import run_query, fetch_query

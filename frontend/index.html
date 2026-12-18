@@ -485,11 +485,17 @@
           <input type="text" id="regName" placeholder="Full Name">
           <input type="email" id="regEmail" placeholder="Email address">
           <input type="password" id="regPwd" placeholder="Create password">
-          <input type="text" id="regCity" placeholder="Your City (e.g. Hyderabad)">
-          <div class="flex gap-4">
-            <input type="number" id="regLat" placeholder="Latitude (-90 to 90)" min="-90" max="90" step="any" required>
-            <input type="number" id="regLon" placeholder="Longitude (-180 to 180)" min="-180" max="180" step="any" required>
-          </div>
+          <label for="regCitySelect">Your city</label>
+          <select id="regCitySelect" onchange="selectRegistrationCity(this.value)">
+            <option value="">Choose your city if location access is unavailable</option>
+          </select>
+          <input type="hidden" id="regCity">
+          <input type="hidden" id="regLat">
+          <input type="hidden" id="regLon">
+          <button type="button" onclick="useCurrentLocation()" style="margin-bottom:8px;">Use my current location</button>
+          <p id="regLocationMessage" role="status" aria-live="polite" style="font-size:0.85rem; color:var(--text-muted); margin:0 0 14px;">
+            Use your current location, or choose a city for an approximate location.
+          </p>
           <select id="regLang">
             <option value="English">🌐 Preferred Language: English</option>
             <option value="Telugu">🌐 Telugu</option>
@@ -1282,6 +1288,79 @@
     });
   }
 
+  const APPROXIMATE_CITY_COORDINATES = {
+    Hyderabad: { lat: 17.3850, lon: 78.4867 },
+    Karimnagar: { lat: 18.4386, lon: 79.1288 },
+    Warangal: { lat: 17.9689, lon: 79.5941 },
+    Bengaluru: { lat: 12.9716, lon: 77.5946 },
+    Chennai: { lat: 13.0827, lon: 80.2707 },
+    Mumbai: { lat: 19.0760, lon: 72.8777 },
+    Delhi: { lat: 28.6139, lon: 77.2090 },
+    Kolkata: { lat: 22.5726, lon: 88.3639 },
+    Pune: { lat: 18.5204, lon: 73.8567 },
+    Ahmedabad: { lat: 23.0225, lon: 72.5714 }
+  };
+
+  function populateRegistrationCities() {
+    const select = document.getElementById('regCitySelect');
+    Object.keys(APPROXIMATE_CITY_COORDINATES).forEach(city => {
+      const option = document.createElement('option');
+      option.value = city;
+      option.textContent = city;
+      select.appendChild(option);
+    });
+  }
+
+  function setRegistrationLocation(city, lat, lon, message) {
+    document.getElementById('regCity').value = city;
+    document.getElementById('regLat').value = lat;
+    document.getElementById('regLon').value = lon;
+    document.getElementById('regLocationMessage').textContent = message;
+  }
+
+  function selectRegistrationCity(city) {
+    const coordinates = APPROXIMATE_CITY_COORDINATES[city];
+    if (!coordinates) return;
+    setRegistrationLocation(
+      city,
+      coordinates.lat,
+      coordinates.lon,
+      `Using an approximate location for ${city}.`
+    );
+  }
+
+  function useCurrentLocation() {
+    const message = document.getElementById('regLocationMessage');
+    const failover = 'Location access was denied or is unavailable. Choose your city below to use an approximate location.';
+    if (!navigator.geolocation) {
+      message.textContent = `Your browser does not support location access. ${failover}`;
+      return;
+    }
+
+    message.textContent = 'Getting your current location...';
+    navigator.geolocation.getCurrentPosition(
+      position => {
+        const citySelect = document.getElementById('regCitySelect');
+        citySelect.value = '';
+        setRegistrationLocation(
+          '',
+          position.coords.latitude,
+          position.coords.longitude,
+          'Using your current location.'
+        );
+      },
+      error => {
+        const reason = error.code === 1
+          ? 'Location permission was denied.'
+          : 'Current location is unavailable.';
+        message.textContent = `${reason} ${failover}`;
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
+    );
+  }
+
+  populateRegistrationCities();
+
   async function register() {
     const emailStr = document.getElementById('regEmail').value.trim();
     const pwdStr = document.getElementById('regPwd').value;
@@ -1295,7 +1374,7 @@
     const lat = Number(latValue);
     const lon = Number(lonValue);
     if (!latValue || !lonValue || !Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180 || (lat === 0 && lon === 0)) {
-      alert("Location looks invalid. Please allow location access or choose your city.");
+      alert("Please use your current location or choose a city for an approximate location.");
       return;
     }
 
