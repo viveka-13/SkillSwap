@@ -17,7 +17,7 @@ import test_support  # noqa: F401
 
 from fastapi.testclient import TestClient
 from main import app
-from agent.memory import run_query, fetch_query
+from agent.memory import run_query, fetch_query, delete_user_cascade
 from agent.trust import (
     PRIOR_MEAN,
     PRIOR_WEIGHT,
@@ -78,10 +78,7 @@ def cleanup():
         run_query("DELETE FROM ExchangeHistory WHERE match_id = ?", (mid,))
         run_query("DELETE FROM Matches WHERE id = ?", (mid,))
     for uid in CREATED_USER_IDS:
-        for tbl in ("TrustHistory", "UserBadges", "UserStreaks", "Notifications", "FraudFlags", "Skills"):
-            run_query(f"DELETE FROM {tbl} WHERE user_id = ?", (uid,))
-        run_query("DELETE FROM Ratings WHERE reviewer_id = ? OR reviewee_id = ?", (uid, uid))
-        run_query("DELETE FROM Users WHERE id = ?", (uid,))
+        delete_user_cascade(uid)
 
 
 def run_tests():

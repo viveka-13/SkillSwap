@@ -340,9 +340,19 @@ def recompute_trust(user_id: str, reason: str = "recompute") -> Optional[Dict[st
         conn.close()
 
 
-def recompute_all(reason: str = "recompute all") -> int:
-    """Recompute split trust scores for every user in the database."""
-    user_rows = fetch_query("SELECT id FROM Users")
+def recompute_all(reason: str = "recompute all", user_ids: Optional[List[str]] = None) -> int:
+    """Recompute split trust scores for all users or a supplied subset."""
+    if user_ids is None:
+        user_rows = fetch_query("SELECT id FROM Users")
+    elif not user_ids:
+        return 0
+    else:
+        unique_ids = list(dict.fromkeys(user_ids))
+        placeholders = ",".join("?" for _ in unique_ids)
+        user_rows = fetch_query(
+            f"SELECT id FROM Users WHERE id IN ({placeholders})",
+            tuple(unique_ids),
+        )
     updated = 0
     for row in user_rows:
         try:

@@ -16,7 +16,7 @@ import test_support  # noqa: F401
 
 from fastapi.testclient import TestClient
 from main import app
-from agent.memory import run_query, fetch_query
+from agent.memory import run_query, fetch_query, delete_user_cascade
 
 client = TestClient(app)
 SECRET_KEY = os.getenv("JWT_SECRET", "super-secret-hackathon-key")
@@ -60,21 +60,15 @@ def cleanup():
         run_query("DELETE FROM EventParticipants WHERE event_id = ?", (eid,))
         run_query("DELETE FROM Events WHERE id = ?", (eid,))
     for uid in CREATED_USER_IDS:
-        run_query("DELETE FROM FraudFlags WHERE user_id = ?", (uid,))
-        run_query("DELETE FROM UserBadges WHERE user_id = ?", (uid,))
-        run_query("DELETE FROM UserStreaks WHERE user_id = ?", (uid,))
-        run_query("DELETE FROM Notifications WHERE user_id = ?", (uid,))
-        run_query("DELETE FROM Ratings WHERE reviewer_id = ? OR reviewee_id = ?", (uid, uid))
-        run_query("DELETE FROM Skills WHERE user_id = ?", (uid,))
-        run_query("DELETE FROM Users WHERE id = ?", (uid,))
+        delete_user_cascade(uid)
 
 
 def run_all_tests():
     print("=== Running Part B HTTP Test Suite ===")
     try:
         # Clean any leftover http_* users from aborted runs
-        run_query("DELETE FROM Skills WHERE user_id LIKE 'http_%'")
-        run_query("DELETE FROM Users WHERE id LIKE 'http_%'")
+        for row in fetch_query("SELECT id FROM Users WHERE id LIKE 'http_%'"):
+            delete_user_cascade(row["id"])
 
         host_id = create_test_user("PartB Host", wallet_balance=100, trust_score=5.0)
         att1_id = create_test_user("PartB Attendee 1", wallet_balance=40)

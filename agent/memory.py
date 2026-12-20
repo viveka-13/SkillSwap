@@ -1,5 +1,7 @@
 import sqlite3
 import os
+import uuid
+from typing import Any
 import chromadb
 
 DEFAULT_SQLITE_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data", "hyperlocal.db"))
@@ -453,5 +455,350 @@ def fetch_query(query: str, params: tuple = ()):
         c.execute(query, params)
         rows = [dict(row) for row in c.fetchall()]
         return rows
+    finally:
+        conn.close()
+
+
+_USER_REFERENCE_COLUMNS = {
+    "user_id",
+    "user1_id",
+    "user2_id",
+    "sender_id",
+    "receiver_id",
+    "caller_id",
+    "reviewer_id",
+    "reviewee_id",
+    "host_id",
+    "generated_for_user_id",
+    "last_edited_by",
+    "cancelled_by",
+    "removed_by",
+    "resolved_by",
+}
+
+
+def create_user_with_skills(
+    *,
+    user_id: str,
+    name: str,
+    email: str,
+    password_hash: str,
+    city: str,
+    lat: float,
+    lon: float,
+    bio: str,
+    preferred_language: str,
+    skills_offered: list,
+    offered_level: str,
+    skills_needed: list,
+    needed_level: str,
+) -> str:
+    """Create an account and its skill rows/embeddings using registration defaults."""
+    skill_rows = []
+    embedding_rows = []
+
+    for skill_type, raw_skills, fallback_level in (
+        ("offered", skills_offered, offered_level),
+        ("needed", skills_needed, needed_level),
+    ):
+        for raw_skill in raw_skills:
+            if isinstance(raw_skill, dict):
+                skill_name = raw_skill.get("skill_name", "")
+                description = raw_skill.get("description") or None
+                level = raw_skill.get("level", fallback_level)
+                category = raw_skill.get("category") or None
+            else:
+                skill_name = str(raw_skill)
+                description = None
+                level = fallback_level
+                category = None
+
+            skill_id = str(uuid.uuid4())
+            skill_rows.append(
+                (skill_id, user_id, skill_name, skill_type, level, description, category)
+            )
+            embedding_rows.append(
+                (
+                    skill_id,
+                    f"{skill_name}: {description}" if description else skill_name,
+                    {
+                        "user_id": user_id,
+                        "type": skill_type,
+                        "skill_name": skill_name,
+                        "level": level,
+                        **({"category": category} if category else {}),
+                    },
+                )
+            )
+
+    conn = _get_conn()
+    conn.isolation_level = None
+    embeddings_attempted = False
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            INSERT INTO Users
+                (id, name, email, password_hash, city, lat, lon, bio, preferred_language)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_id,
+                name,
+                email,
+                password_hash,
+                city,
+                lat,
+                lon,
+                bio,
+                preferred_language,
+            ),
+        )
+        conn.executemany(
+            """
+            INSERT INTO Skills (id, user_id, skill_name, type, level, description, category)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            skill_rows,
+        )
+        if embedding_rows:
+            embeddings_attempted = True
+            skills_collection.add(
+                ids=[row[0] for row in embedding_rows],
+                documents=[row[1] for row in embedding_rows],
+                metadatas=[row[2] for row in embedding_rows],
+            )
+        conn.execute("COMMIT")
+        return user_id
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        if embeddings_attempted:
+            skills_collection.delete(ids=[row[0] for row in embedding_rows])
+        raise
+    finally:
+        conn.close()
+
+
+def delete_user_cascade(user_id: str) -> bool:
+    """Delete one account and its related SQL rows and Chroma embeddings atomically."""
+    collections = (skills_collection, profiles_collection)
+    embedding_snapshots = []
+    for collection in collections:
+        snapshot = collection.get(
+            where={"user_id": user_id},
+            include=["metadatas", "documents", "embeddings"],
+        )
+        embedding_snapshots.append((collection, snapshot))
+
+    conn = _get_conn()
+    conn.isolation_level = None
+    changed_collections = []
+
+    def placeholders(values: tuple) -> str:
+        return ",".join("?" for _ in values)
+
+    def delete_references(
+        table: str,
+        match_ids: tuple,
+        event_ids: tuple,
+        exchange_ids: tuple,
+    ) -> int:
+        columns = {
+            row[1]
+            for row in conn.execute(
+                f'PRAGMA table_info("{table.replace(chr(34), chr(34) * 2)}")'
+            )
+        }
+        predicates = []
+        params = []
+        for column in columns:
+            if column.lower() in _USER_REFERENCE_COLUMNS:
+                predicates.append(f'"{column}" = ?')
+                params.append(user_id)
+            elif column.lower() == "match_id" and match_ids:
+                predicates.append(f'"{column}" IN ({placeholders(match_ids)})')
+                params.extend(match_ids)
+            elif column.lower() == "event_id" and event_ids:
+                predicates.append(f'"{column}" IN ({placeholders(event_ids)})')
+                params.extend(event_ids)
+            elif column.lower() == "exchange_id" and (exchange_ids or match_ids):
+                related_ids = tuple(set(exchange_ids).union(match_ids))
+                predicates.append(f'"{column}" IN ({placeholders(related_ids)})')
+                params.extend(related_ids)
+        if not predicates:
+            return 0
+        cursor = conn.execute(
+            f'DELETE FROM "{table.replace(chr(34), chr(34) * 2)}" WHERE '
+            + " OR ".join(predicates),
+            params,
+        )
+        return cursor.rowcount
+
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("BEGIN IMMEDIATE")
+
+        match_rows = conn.execute(
+            """
+            SELECT id, user1_id, user2_id, status, credits_held
+            FROM Matches
+            WHERE user1_id = ? OR user2_id = ? OR cancelled_by = ? OR removed_by = ?
+            """,
+            (user_id, user_id, user_id, user_id),
+        ).fetchall()
+        match_ids = tuple(row[0] for row in match_rows)
+        event_ids = tuple(
+            row[0]
+            for row in conn.execute("SELECT id FROM Events WHERE host_id = ?", (user_id,))
+        )
+        exchange_ids = (
+            tuple(
+                row[0]
+                for row in conn.execute(
+                    f"SELECT id FROM ExchangeHistory WHERE match_id IN ({placeholders(match_ids)})",
+                    match_ids,
+                )
+            )
+            if match_ids
+            else ()
+        )
+
+        # Return escrow to an external requester if the deleted user was the acceptor.
+        for match in match_rows:
+            if (
+                match[3] == "in_progress"
+                and match[2] == user_id
+                and match[1] != user_id
+                and match[4]
+            ):
+                conn.execute(
+                    "UPDATE Users SET wallet_balance = wallet_balance + ? WHERE id = ?",
+                    (match[4], match[1]),
+                )
+
+        # Return held event credits to attendees if the deleted user hosted the event.
+        if event_ids:
+            event_placeholders = placeholders(event_ids)
+            attendees = conn.execute(
+                f"""
+                SELECT user_id, credits_held
+                FROM EventParticipants
+                WHERE event_id IN ({event_placeholders})
+                  AND status = 'confirmed'
+                  AND user_id != ?
+                """,
+                (*event_ids, user_id),
+            ).fetchall()
+            for attendee_id, credits_held in attendees:
+                if credits_held:
+                    conn.execute(
+                        "UPDATE Users SET wallet_balance = wallet_balance + ? WHERE id = ?",
+                        (credits_held, attendee_id),
+                    )
+
+        child_tables = (
+            "EventRatings",
+            "EventMessages",
+            "EventParticipants",
+            "Ratings",
+            "Messages",
+            "VoiceMessages",
+            "YoutubeLinks",
+            "Calls",
+            "LearningPaths",
+            "SharedNotes",
+            "ExchangeHistory",
+            "FraudFlags",
+            "Notifications",
+            "CommunityFeed",
+            "UserBadges",
+            "UserStreaks",
+            "PushSubscriptions",
+            "Skills",
+            "TrustHistory",
+        )
+        for table in child_tables:
+            delete_references(table, match_ids, event_ids, exchange_ids)
+
+        if event_ids:
+            conn.execute(
+                f"DELETE FROM Events WHERE id IN ({placeholders(event_ids)})",
+                event_ids,
+            )
+        if match_ids:
+            conn.execute(
+                f"DELETE FROM Matches WHERE id IN ({placeholders(match_ids)})",
+                match_ids,
+            )
+        user_deleted = conn.execute("DELETE FROM Users WHERE id = ?", (user_id,)).rowcount > 0
+
+        for collection, snapshot in embedding_snapshots:
+            ids = snapshot.get("ids") or []
+            if ids:
+                changed_collections.append((collection, snapshot))
+                collection.delete(ids=ids)
+            remaining = collection.get(where={"user_id": user_id}, include=["metadatas"])
+            if remaining.get("ids"):
+                raise RuntimeError(
+                    f"Failed to remove {len(remaining['ids'])} {collection.name} embeddings "
+                    f"for user {user_id}."
+                )
+
+        for table in child_tables + ("Events", "Matches"):
+            table_columns = conn.execute(
+                f'PRAGMA table_info("{table.replace(chr(34), chr(34) * 2)}")'
+            ).fetchall()
+            for row in table_columns:
+                column = row[1]
+                lower_column = column.lower()
+                if lower_column in _USER_REFERENCE_COLUMNS:
+                    query = f'SELECT 1 FROM "{table}" WHERE "{column}" = ? LIMIT 1'
+                    params = (user_id,)
+                elif lower_column == "match_id" and match_ids:
+                    query = (
+                        f'SELECT 1 FROM "{table}" WHERE "{column}" '
+                        f'IN ({placeholders(match_ids)}) LIMIT 1'
+                    )
+                    params = match_ids
+                elif lower_column == "event_id" and event_ids:
+                    query = (
+                        f'SELECT 1 FROM "{table}" WHERE "{column}" '
+                        f'IN ({placeholders(event_ids)}) LIMIT 1'
+                    )
+                    params = event_ids
+                elif lower_column == "exchange_id" and (exchange_ids or match_ids):
+                    related_ids = tuple(set(exchange_ids).union(match_ids))
+                    query = (
+                        f'SELECT 1 FROM "{table}" WHERE "{column}" '
+                        f'IN ({placeholders(related_ids)}) LIMIT 1'
+                    )
+                    params = related_ids
+                else:
+                    continue
+                if conn.execute(query, params).fetchone():
+                    raise RuntimeError(f"Related row remains in {table}.{column}.")
+        conn.execute("COMMIT")
+        return user_deleted
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        for collection, snapshot in changed_collections:
+            ids = snapshot.get("ids") or []
+            if not ids:
+                continue
+            documents = snapshot.get("documents")
+            metadatas = snapshot.get("metadatas")
+            embeddings = snapshot.get("embeddings")
+            restore = {"ids": ids}
+            if documents is not None:
+                restore["documents"] = documents
+            if metadatas is not None:
+                restore["metadatas"] = metadatas
+            if embeddings is not None:
+                restore["embeddings"] = embeddings.tolist() if hasattr(embeddings, "tolist") else embeddings
+            collection.upsert(**restore)
+        raise
     finally:
         conn.close()

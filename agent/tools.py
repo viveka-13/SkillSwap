@@ -7,6 +7,8 @@ from agent.location import is_valid_location
 from langchain_core.messages import HumanMessage
 from langchain_groq import ChatGroq
 
+MATCH_SKILL_SEARCH_LIMIT = 20
+
 def haversine(lat1, lon1, lat2, lon2):
     if not all(is_valid_location(lat, lon) for lat, lon in ((lat1, lon1), (lat2, lon2))):
         return None
@@ -29,7 +31,7 @@ def match_skills(skill_name: str, type_needed: str) -> list:
     """Uses ChromaDB semantic search to find similar skills in the database. Returns user_ids."""
     results = skills_collection.query(
         query_texts=[skill_name],
-        n_results=10,
+        n_results=MATCH_SKILL_SEARCH_LIMIT,
         where={"type": type_needed}
     )
     # the metadatas contains user_id

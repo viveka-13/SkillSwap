@@ -20,25 +20,31 @@ import bcrypt
 from agent.workflow import run_matchmaking
 from agent.location import INVALID_LOCATION_MESSAGE, is_valid_location
 from agent.push import send_push_to_user
-from agent.memory import run_query, fetch_query, skills_collection, _TRUST_MIGRATION_JUST_RAN
+from agent.memory import (
+    run_query,
+    fetch_query,
+    create_user_with_skills,
+    _TRUST_MIGRATION_JUST_RAN,
+)
 
 import logging
 logger = logging.getLogger(__name__)
 
-# Run one-time trust backfill if the split-trust columns were just added to an existing DB
-if _TRUST_MIGRATION_JUST_RAN:
-    try:
-        from agent.trust import recompute_all
-        recompute_all()
-    except Exception:
-        logger.exception("Startup split-trust backfill failed")
+if os.environ.get("SKILLSWAP_SKIP_STARTUP_MUTATIONS") != "1":
+    # Run one-time trust backfill if split-trust columns were just added.
+    if _TRUST_MIGRATION_JUST_RAN:
+        try:
+            from agent.trust import recompute_all
+            recompute_all()
+        except Exception:
+            logger.exception("Startup split-trust backfill failed")
 
-# Idempotently backfill badges for users whose exchanges predate the badge system
-try:
-    from agent.gamification import backfill_all_badges
-    backfill_all_badges()
-except Exception:
-    logger.exception("Startup badge backfill failed")
+    # Idempotently backfill badges for users whose exchanges predate the badge system.
+    try:
+        from agent.gamification import backfill_all_badges
+        backfill_all_badges()
+    except Exception:
+        logger.exception("Startup badge backfill failed")
 
 # Fraud detection imports (lazy to avoid circular imports at module level)
 def _get_fraud_module():
@@ -97,12 +103,13 @@ def groq_whisper_transcribe(audio_bytes: bytes, filename: str = 'audio.webm', de
 load_dotenv()
 app = FastAPI()
 
-# Seed gamification badges at startup
-try:
-    from agent.gamification import seed_badges
-    seed_badges()
-except Exception as e:
-    print(f'Badge seeding failed (non-critical): {e}')
+# Seed gamification badges at startup.
+if os.environ.get("SKILLSWAP_SKIP_STARTUP_MUTATIONS") != "1":
+    try:
+        from agent.gamification import seed_badges
+        seed_badges()
+    except Exception:
+        logger.exception("Badge seeding failed")
 
 
 app.add_middleware(
@@ -300,56 +307,21 @@ async def register(user: UserRegister):
     hashed_pwd = hash_password(user.password)
     user_id = str(uuid.uuid4())
     try:
-        run_query(
-            "INSERT INTO Users (id, name, email, password_hash, city, lat, lon, bio, preferred_language) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (user_id, user.name, email, hashed_pwd, user.city, user.lat, user.lon, user.bio, user.preferred_language)
+        create_user_with_skills(
+            user_id=user_id,
+            name=user.name,
+            email=email,
+            password_hash=hashed_pwd,
+            city=user.city,
+            lat=user.lat,
+            lon=user.lon,
+            bio=user.bio,
+            preferred_language=user.preferred_language,
+            skills_offered=user.skills_offered,
+            offered_level=user.offered_level,
+            skills_needed=user.skills_needed,
+            needed_level=user.needed_level,
         )
-        
-        # --- Guided Skill Entry: save structured skill data ---
-        def _normalize_skill(raw, fallback_level):
-            """Accept either a dict/SkillEntry or a plain string for backward compat."""
-            if isinstance(raw, dict):
-                return {
-                    "skill_name": raw.get("skill_name", ""),
-                    "description": raw.get("description") or None,
-                    "level": raw.get("level", fallback_level),
-                    "category": raw.get("category") or None,
-                }
-            # Plain string (old format)
-            return {"skill_name": str(raw), "description": None, "level": fallback_level, "category": None}
-
-        def _embed_text(skill_name, description):
-            """Build the text to embed into ChromaDB — richer than skill_name alone."""
-            if description:
-                return f"{skill_name}: {description}"
-            return skill_name
-
-        for raw_skill in user.skills_offered:
-            s = _normalize_skill(raw_skill, user.offered_level)
-            skill_id = str(uuid.uuid4())
-            run_query(
-                "INSERT INTO Skills (id, user_id, skill_name, type, level, description, category) VALUES (?, ?, ?, 'offered', ?, ?, ?)",
-                (skill_id, user_id, s["skill_name"], s["level"], s["description"], s["category"])
-            )
-            embed_doc = _embed_text(s["skill_name"], s["description"])
-            meta = {"user_id": user_id, "type": "offered", "skill_name": s["skill_name"], "level": s["level"]}
-            if s["category"]:
-                meta["category"] = s["category"]
-            skills_collection.add(documents=[embed_doc], metadatas=[meta], ids=[skill_id])
-
-        for raw_skill in user.skills_needed:
-            s = _normalize_skill(raw_skill, user.needed_level)
-            skill_id = str(uuid.uuid4())
-            run_query(
-                "INSERT INTO Skills (id, user_id, skill_name, type, level, description, category) VALUES (?, ?, ?, 'needed', ?, ?, ?)",
-                (skill_id, user_id, s["skill_name"], s["level"], s["description"], s["category"])
-            )
-            embed_doc = _embed_text(s["skill_name"], s["description"])
-            meta = {"user_id": user_id, "type": "needed", "skill_name": s["skill_name"], "level": s["level"]}
-            if s["category"]:
-                meta["category"] = s["category"]
-            skills_collection.add(documents=[embed_doc], metadatas=[meta], ids=[skill_id])
-            
         return {"status": "success", "user_id": user_id}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
