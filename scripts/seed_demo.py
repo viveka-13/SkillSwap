@@ -17,7 +17,7 @@ EMAIL_DOMAIN = "@seed.skillswap.demo"
 PROFILES = [
     {
         "key": "aster01",
-        "name": "Aster-01",
+        "name": "Ananya Reddy",
         "city": "Hyderabad",
         "lat": 17.3850,
         "lon": 78.4867,
@@ -34,7 +34,7 @@ PROFILES = [
     },
     {
         "key": "beryl02",
-        "name": "Beryl-02",
+        "name": "Rohit Verma",
         "city": "Secunderabad",
         "lat": 17.4399,
         "lon": 78.4983,
@@ -51,7 +51,7 @@ PROFILES = [
     },
     {
         "key": "cinder03",
-        "name": "Cinder-03",
+        "name": "Sneha Kulkarni",
         "city": "Warangal",
         "lat": 17.9689,
         "lon": 79.5941,
@@ -67,7 +67,7 @@ PROFILES = [
     },
     {
         "key": "dapple04",
-        "name": "Dapple-04",
+        "name": "Arjun Rao",
         "city": "Karimnagar",
         "lat": 18.4386,
         "lon": 79.1288,
@@ -84,7 +84,7 @@ PROFILES = [
     },
     {
         "key": "ember05",
-        "name": "Ember-05",
+        "name": "Kavya Nair",
         "city": "Hyderabad",
         "lat": 17.4065,
         "lon": 78.4772,
@@ -101,7 +101,7 @@ PROFILES = [
     },
     {
         "key": "fable06",
-        "name": "Fable-06",
+        "name": "Ishaan Mehta",
         "city": "Warangal",
         "lat": 17.9750,
         "lon": 79.6010,
@@ -118,7 +118,7 @@ PROFILES = [
     },
     {
         "key": "glimmer07",
-        "name": "Glimmer-07",
+        "name": "Meera Joshi",
         "city": "Karimnagar",
         "lat": 18.4400,
         "lon": 79.1300,
@@ -135,7 +135,7 @@ PROFILES = [
     },
     {
         "key": "harbor08",
-        "name": "Harbor-08",
+        "name": "Aditya Iyer",
         "city": "Hyderabad",
         "lat": 17.3900,
         "lon": 78.4900,
