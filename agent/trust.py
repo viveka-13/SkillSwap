@@ -205,7 +205,8 @@ def recompute_trust(user_id: str, reason: str = "recompute") -> Optional[Dict[st
             SELECT COUNT(*) FROM Matches
             WHERE (user1_id = ? OR user2_id = ?)
               AND (
-                  (status = 'cancelled' AND cancelled_by = ?)
+                  (status = 'cancelled' AND cancelled_by = ?
+                   AND COALESCE(cancel_reason, '') != 'user blocked')
                   OR (status = 'removed' AND removed_by = ?)
               )
             """,

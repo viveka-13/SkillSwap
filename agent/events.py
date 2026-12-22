@@ -161,6 +161,9 @@ def create_event(host_id: str, data: dict) -> dict:
     POST /api/events
     Validates input, runs moderation, applies hosting guards, and creates an event.
     """
+    from agent.safety import ensure_not_suspended
+
+    ensure_not_suspended(host_id)
     title = (data.get("title") or "").strip()
     description = (data.get("description") or "").strip()
     skill_name = (data.get("skill_name") or "").strip()
@@ -454,6 +457,7 @@ def get_events(
     """
     auto_abandon_stale_events()
     check_and_send_event_reminders(user_id)
+    from agent.safety import event_contains_blocked_user
 
     user = get_user_profile(user_id)
     user_lat = user.get("lat") if user else None
@@ -490,6 +494,8 @@ def get_events(
     filtered = []
 
     for ev in raw_events:
+        if event_contains_blocked_user(ev["id"], user_id):
+            continue
         # Check starts_at in future
         try:
             ev_dt = parse_iso_datetime(ev["starts_at"])
@@ -675,6 +681,10 @@ def get_event_detail(event_id: str, user_id: str) -> Dict[str, Any]:
     if not rows:
         raise HTTPException(status_code=404, detail="Event not found.")
     ev = rows[0]
+    from agent.safety import event_contains_blocked_user
+
+    if event_contains_blocked_user(event_id, user_id):
+        raise HTTPException(status_code=404, detail="Event not found.")
 
     # Current user's participant status
     p_rows = fetch_query("SELECT status, credits_held, waitlist_position FROM EventParticipants WHERE event_id = ? AND user_id = ?", (event_id, user_id))
@@ -698,6 +708,8 @@ def get_event_detail(event_id: str, user_id: str) -> Dict[str, Any]:
 
     participants_view = []
     for p in all_participants:
+        if event_contains_blocked_user(event_id, user_id) and p["user_id"] != user_id:
+            continue
         # Non-hosts only see confirmed and attended participants
         if is_host or p["status"] in ("confirmed", "attended"):
             participants_view.append({
@@ -770,6 +782,9 @@ def join_event(event_id: str, user_id: str) -> Dict[str, Any]:
     Runs in a single BEGIN IMMEDIATE transaction to prevent race conditions on seats.
     """
     user = get_user_profile(user_id)
+    from agent.safety import ensure_not_suspended, ensure_pair_not_blocked
+
+    ensure_not_suspended(user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
     if user.get("fraud_flag") == "restricted":
@@ -791,6 +806,16 @@ def join_event(event_id: str, user_id: str) -> Dict[str, Any]:
         # Convert to dict
         columns = [desc[0] for desc in c.description]
         event = dict(zip(columns, ev_row))
+        ensure_pair_not_blocked(user_id, event["host_id"])
+        existing_users = c.execute(
+            """
+            SELECT user_id FROM EventParticipants
+            WHERE event_id = ? AND status IN ('confirmed', 'attended', 'waitlisted')
+            """,
+            (event_id,),
+        ).fetchall()
+        for (existing_user_id,) in existing_users:
+            ensure_pair_not_blocked(user_id, existing_user_id)
 
         # Guards
         if event["host_id"] == user_id:
@@ -1142,6 +1167,7 @@ def get_my_events(user_id: str) -> Dict[str, Any]:
     """
     auto_abandon_stale_events()
     check_and_send_event_reminders(user_id)
+    from agent.safety import event_contains_blocked_user
 
     now_utc = datetime.now(timezone.utc)
 
@@ -1162,6 +1188,8 @@ def get_my_events(user_id: str) -> Dict[str, Any]:
     hosted_past = []
 
     for ev in hosted_rows:
+        if event_contains_blocked_user(ev["id"], user_id):
+            continue
         # Confirmed count
         c_cnt = fetch_query("SELECT COUNT(*) as cnt FROM EventParticipants WHERE event_id = ? AND status = 'confirmed'", (ev["id"],))[0]["cnt"]
         spots_left = max(0, ev["capacity"] - c_cnt)
@@ -1214,6 +1242,8 @@ def get_my_events(user_id: str) -> Dict[str, Any]:
     joined_past = []
 
     for ev in joined_rows:
+        if event_contains_blocked_user(ev["id"], user_id):
+            continue
         c_cnt = fetch_query("SELECT COUNT(*) as cnt FROM EventParticipants WHERE event_id = ? AND status = 'confirmed'", (ev["id"],))[0]["cnt"]
         spots_left = max(0, ev["capacity"] - c_cnt)
         my_status = ev["my_status"]
@@ -1275,9 +1305,13 @@ def get_event_messages(event_id: str, user_id: str, after_id: Optional[str] = No
     Waitlisted, cancelled and outsiders receive HTTP 403.
     Supports ?after_id= for polling.
     """
+    from agent.safety import event_contains_blocked_user
+
     # 1. Fetch Event
     ev_rows = fetch_query("SELECT id, host_id FROM Events WHERE id = ?", (event_id,))
     if not ev_rows:
+        raise HTTPException(status_code=404, detail="Event not found.")
+    if event_contains_blocked_user(event_id, user_id):
         raise HTTPException(status_code=404, detail="Event not found.")
     event = ev_rows[0]
 
@@ -1352,6 +1386,9 @@ def post_event_message(event_id: str, user_id: str, content: str) -> Dict[str, A
     - Chat moderation check: flagged content is rejected with 422 and not stored.
     - Throttled in-app notification (at most 1 per recipient per event per 5 minutes).
     """
+    from agent.safety import ensure_not_suspended, event_contains_blocked_user
+
+    ensure_not_suspended(user_id)
     content = (content or "").strip()
     if not content:
         raise HTTPException(status_code=422, detail="Message content cannot be empty.")
@@ -1362,6 +1399,8 @@ def post_event_message(event_id: str, user_id: str, content: str) -> Dict[str, A
     ev_rows = fetch_query("SELECT id, host_id, title FROM Events WHERE id = ?", (event_id,))
     if not ev_rows:
         raise HTTPException(status_code=404, detail="Event not found.")
+    if event_contains_blocked_user(event_id, user_id):
+        raise HTTPException(status_code=403, detail="This action is unavailable.")
     event = ev_rows[0]
 
     # 2. Check permission
@@ -1634,6 +1673,9 @@ def rate_event(
       or legacy `rating` (treated as skill_rating with reliability_rating = NULL).
     - Recomputes host's split trust scores via agent.trust.recompute_trust.
     """
+    from agent.safety import ensure_not_suspended, ensure_pair_not_blocked
+
+    ensure_not_suspended(user_id)
     # 1. Resolve and validate rating bounds
     if skill_rating is None and reliability_rating is None:
         if rating is None:
@@ -1661,6 +1703,7 @@ def rate_event(
         raise HTTPException(status_code=404, detail="Event not found.")
     event = ev_rows[0]
     host_id = event["host_id"]
+    ensure_pair_not_blocked(user_id, host_id)
 
     # 3. Check completion status
     if event["status"] != "completed":

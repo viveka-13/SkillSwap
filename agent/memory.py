@@ -207,6 +207,35 @@ def init_db():
             FOREIGN KEY (badge_id) REFERENCES Badges(id),
             UNIQUE(user_id, badge_id)
         );
+        CREATE TABLE IF NOT EXISTS Reports (
+            id TEXT PRIMARY KEY,
+            reporter_id TEXT NOT NULL,
+            target_type TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            reported_user_id TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            details TEXT,
+            evidence_snapshot TEXT,
+            status TEXT NOT NULL DEFAULT 'open',
+            priority TEXT NOT NULL DEFAULT 'normal',
+            admin_note TEXT,
+            resolution_action TEXT,
+            resolved_by TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            resolved_at TIMESTAMP,
+            FOREIGN KEY (reporter_id) REFERENCES Users(id),
+            FOREIGN KEY (reported_user_id) REFERENCES Users(id),
+            FOREIGN KEY (resolved_by) REFERENCES Users(id)
+        );
+        CREATE TABLE IF NOT EXISTS Blocks (
+            id TEXT PRIMARY KEY,
+            blocker_id TEXT NOT NULL,
+            blocked_id TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (blocker_id, blocked_id),
+            FOREIGN KEY (blocker_id) REFERENCES Users(id),
+            FOREIGN KEY (blocked_id) REFERENCES Users(id)
+        );
     """)
     # Safely add preferred_language to Users if it doesn't exist
     try:
@@ -260,8 +289,20 @@ def init_db():
         c.execute("ALTER TABLE Users ADD COLUMN fraud_flagged_at TIMESTAMP")
     except:
         pass
+    for col, coltype in [
+        ("moderation_status", "TEXT"),
+        ("moderation_note", "TEXT"),
+    ]:
+        try:
+            c.execute(f"ALTER TABLE Users ADD COLUMN {col} {coltype}")
+        except:
+            pass
     try:
         c.execute("ALTER TABLE Matches ADD COLUMN cancelled_by TEXT")
+    except:
+        pass
+    try:
+        c.execute("ALTER TABLE Matches ADD COLUMN cancel_reason TEXT")
     except:
         pass
         
@@ -327,6 +368,10 @@ def init_db():
     c.execute("CREATE INDEX IF NOT EXISTS idx_events_host_id ON Events(host_id);")
     c.execute("CREATE INDEX IF NOT EXISTS idx_event_parts_event ON EventParticipants(event_id, status);")
     c.execute("CREATE INDEX IF NOT EXISTS idx_event_parts_user ON EventParticipants(user_id);")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_reports_status_created ON Reports(status, created_at);")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_reports_user_status_created ON Reports(reported_user_id, status, created_at);")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_blocks_blocker ON Blocks(blocker_id);")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_blocks_blocked ON Blocks(blocked_id);")
 
     # Guarded ALTER TABLE for reminder_sent on EventParticipants
     try:
@@ -474,6 +519,10 @@ _USER_REFERENCE_COLUMNS = {
     "cancelled_by",
     "removed_by",
     "resolved_by",
+    "reporter_id",
+    "reported_user_id",
+    "blocker_id",
+    "blocked_id",
 }
 
 
@@ -711,6 +760,8 @@ def delete_user_cascade(user_id: str) -> bool:
             "SharedNotes",
             "ExchangeHistory",
             "FraudFlags",
+            "Reports",
+            "Blocks",
             "Notifications",
             "CommunityFeed",
             "UserBadges",

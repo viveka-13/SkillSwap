@@ -235,6 +235,19 @@ class VoiceUploadRequest(BaseModel):
 class DeleteMessageRequest(BaseModel):
     mode: str  # "for_me" or "for_everyone"
 
+class ReportRequest(BaseModel):
+    target_type: str
+    target_id: str
+    reason: str
+    details: Optional[str] = None
+
+class BlockRequest(BaseModel):
+    blocked_user_id: str
+
+class ResolveReportRequest(BaseModel):
+    action: str
+    admin_note: Optional[str] = None
+
 # WhatsApp-style: allow "delete for everyone" within this window only
 DELETE_FOR_EVERYONE_WINDOW_MINUTES = 30
 
@@ -373,7 +386,15 @@ async def login(creds: UserLogin):
         raise HTTPException(status_code=401, detail="Invalid credentials")
     
     token = jwt.encode({"sub": rows[0]["id"], "exp": datetime.utcnow() + timedelta(days=1)}, SECRET_KEY, algorithm="HS256")
-    return {"token": token, "user": {"id": rows[0]["id"], "name": rows[0]["name"]}}
+    return {
+        "token": token,
+        "user": {
+            "id": rows[0]["id"],
+            "name": rows[0]["name"],
+            "moderation_status": rows[0].get("moderation_status"),
+            "moderation_note": rows[0].get("moderation_note"),
+        },
+    }
 
 @app.post("/api/matches")
 async def get_matches(req: MatchRequest, user_id: str = Depends(get_current_user_id)):
@@ -385,10 +406,10 @@ async def get_matches(req: MatchRequest, user_id: str = Depends(get_current_user
 # ---------------------------------------------------------------------------
 @app.get("/api/admin/fraud-flags")
 async def get_fraud_flags(user_id: str = Depends(get_current_user_id)):
-    """Get all unresolved fraud flags.
-    TODO: Add proper Role-Based Access Control (RBAC).
-    Currently any authenticated user can technically hit this if they know the URL,
-    which is a known gap to be fixed later."""
+    """Get all unresolved fraud flags."""
+    from agent.safety import require_admin
+
+    require_admin(user_id)
     flags = fetch_query(
         "SELECT f.*, u.name as user_name FROM FraudFlags f JOIN Users u ON f.user_id = u.id WHERE f.resolved_at IS NULL ORDER BY f.created_at DESC"
     )
@@ -396,8 +417,10 @@ async def get_fraud_flags(user_id: str = Depends(get_current_user_id)):
 
 @app.post("/api/admin/fraud-flags/{flag_id}/resolve")
 async def resolve_fraud_flag(flag_id: str, user_id: str = Depends(get_current_user_id)):
-    """Resolve a fraud flag and recalculate user status.
-    TODO: Add proper RBAC."""
+    """Resolve a fraud flag and recalculate user status."""
+    from agent.safety import require_admin
+
+    require_admin(user_id)
     flag = fetch_query("SELECT user_id FROM FraudFlags WHERE id = ?", (flag_id,))
     if not flag:
         raise HTTPException(status_code=404, detail="Flag not found")
@@ -422,6 +445,9 @@ async def resolve_fraud_flag(flag_id: str, user_id: str = Depends(get_current_us
 @app.post("/api/admin/trust/recompute-all")
 async def admin_recompute_all_trust(user_id: str = Depends(get_current_user_id)):
     """Recompute split trust scores for all users (same auth guard as /api/admin/fraud-flags)."""
+    from agent.safety import require_admin
+
+    require_admin(user_id)
     from agent.trust import recompute_all
     count = recompute_all()
     return {"status": "ok", "users_recomputed": count}
@@ -429,6 +455,9 @@ async def admin_recompute_all_trust(user_id: str = Depends(get_current_user_id))
 @app.post("/api/admin/gamification/backfill-badges")
 async def admin_backfill_badges(user_id: str = Depends(get_current_user_id)):
     """Idempotently award earned badges to all users (same auth guard as /api/admin/fraud-flags)."""
+    from agent.safety import require_admin
+
+    require_admin(user_id)
     from agent.gamification import backfill_all_badges
     count = backfill_all_badges()
     return {"status": "ok", "users_processed": count}
@@ -442,12 +471,79 @@ async def get_user_trust(target_user_id: str, user_id: str = Depends(get_current
         raise HTTPException(status_code=404, detail="User not found")
     return breakdown
 
+@app.post("/api/reports", status_code=201)
+async def submit_report(req: ReportRequest, user_id: str = Depends(get_current_user_id)):
+    from agent.safety import create_report
+
+    return create_report(user_id, req.target_type, req.target_id, req.reason, req.details)
+
+@app.post("/api/blocks", status_code=201)
+async def create_block(req: BlockRequest, user_id: str = Depends(get_current_user_id)):
+    from agent.safety import block_user
+
+    return block_user(user_id, req.blocked_user_id)
+
+@app.delete("/api/blocks/{target_user_id}")
+async def delete_block(target_user_id: str, user_id: str = Depends(get_current_user_id)):
+    from agent.safety import unblock_user
+
+    unblock_user(user_id, target_user_id)
+    return {"status": "unblocked"}
+
+@app.get("/api/blocks")
+async def get_blocks(user_id: str = Depends(get_current_user_id)):
+    from agent.safety import list_blocked_users
+
+    return {"blocks": list_blocked_users(user_id)}
+
+@app.get("/api/admin/reports")
+async def admin_list_reports(
+    status: Optional[str] = None,
+    reason: Optional[str] = None,
+    limit: int = 20,
+    offset: int = 0,
+    user_id: str = Depends(get_current_user_id),
+):
+    from agent.safety import list_reports, require_admin
+
+    require_admin(user_id)
+    return list_reports(status, reason, limit, offset)
+
+@app.get("/api/admin/reports/{report_id}")
+async def admin_get_report(report_id: str, user_id: str = Depends(get_current_user_id)):
+    from agent.safety import get_report, require_admin
+
+    require_admin(user_id)
+    return get_report(report_id)
+
+@app.post("/api/admin/reports/{report_id}/resolve")
+async def admin_resolve_report(
+    report_id: str,
+    req: ResolveReportRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    from agent.safety import require_admin, resolve_report
+
+    require_admin(user_id)
+    return resolve_report(report_id, user_id, req.action, req.admin_note)
+
+@app.post("/api/admin/users/{target_user_id}/unsuspend")
+async def admin_unsuspend_user(
+    target_user_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    from agent.safety import require_admin, unsuspend_user
+
+    require_admin(user_id)
+    return unsuspend_user(target_user_id)
+
 @app.get("/api/dashboard")
 async def get_dashboard(user_id: str = Depends(get_current_user_id)):
     from agent.trust import IS_NEW_THRESHOLD
     rows = fetch_query(
         """SELECT id, name, email, city, lat, lon, bio, trust_score, wallet_balance,
-                  skill_quality_score, reliability_score, skill_rating_count, reliability_event_count
+                  skill_quality_score, reliability_score, skill_rating_count, reliability_event_count,
+                  moderation_status, moderation_note
            FROM Users WHERE id = ?""",
         (user_id,),
     )
@@ -470,6 +566,12 @@ async def get_dashboard(user_id: str = Depends(get_current_user_id)):
 @app.post("/api/exchange/request")
 async def send_exchange_request(req: ExchangeRequest, user_id: str = Depends(get_current_user_id)):
     """Send a skill exchange request to another user."""
+    from agent.safety import ensure_not_suspended, ensure_pair_not_blocked
+
+    ensure_not_suspended(user_id)
+    if not fetch_query("SELECT id FROM Users WHERE id = ?", (req.matched_user_id,)):
+        raise HTTPException(status_code=404, detail="User not found.")
+    ensure_pair_not_blocked(user_id, req.matched_user_id)
     # Fraud check: restricted users cannot create new exchange requests
     user_row = fetch_query("SELECT fraud_flag FROM Users WHERE id = ?", (user_id,))
     if user_row and user_row[0].get("fraud_flag") == "restricted":
@@ -501,11 +603,15 @@ async def send_exchange_request(req: ExchangeRequest, user_id: str = Depends(get
 @app.post("/api/exchange/accept/{match_id}")
 async def accept_exchange(match_id: str, user_id: str = Depends(get_current_user_id)):
     """Accept an exchange request - holds credits in escrow."""
+    from agent.safety import ensure_not_suspended, ensure_pair_not_blocked
+
+    ensure_not_suspended(user_id)
     match = fetch_query("SELECT * FROM Matches WHERE id = ? AND user2_id = ?", (match_id, user_id))
     if not match:
         raise HTTPException(status_code=404, detail="Match not found")
     if match[0]["status"] != "pending":
         raise HTTPException(status_code=400, detail="Already processed")
+    ensure_pair_not_blocked(user_id, match[0]["user1_id"])
     
     # Check requester wallet balance
     requester = fetch_query("SELECT wallet_balance FROM Users WHERE id = ?", (match[0]["user1_id"],))
@@ -698,6 +804,9 @@ class RateExchangeRequest(BaseModel):
 @app.post("/api/exchange/{match_id}/rate", status_code=201)
 async def rate_exchange(match_id: str, req: RateExchangeRequest, user_id: str = Depends(get_current_user_id)):
     """Rate a completed 1-to-1 exchange with skill_rating and reliability_rating (or legacy rating)."""
+    from agent.safety import ensure_not_suspended
+
+    ensure_not_suspended(user_id)
     match_rows = fetch_query("SELECT * FROM Matches WHERE id = ?", (match_id,))
     if not match_rows:
         raise HTTPException(status_code=404, detail="Exchange match not found.")
@@ -856,6 +965,10 @@ async def get_chat_rooms(user_id: str = Depends(get_current_user_id)):
            ORDER BY m.created_at DESC""",
         (user_id, user_id, user_id)
     )
+    from agent.safety import get_blocked_user_ids
+
+    blocked_ids = get_blocked_user_ids(user_id)
+    rooms = [room for room in rooms if room["other_user_id"] not in blocked_ids]
     return {"rooms": rooms}
 
 @app.get("/api/chat/{match_id}/messages")
@@ -1023,9 +1136,14 @@ async def log_call(req: CallLogRequest, user_id: str = Depends(get_current_user_
 @app.post("/api/chat/{match_id}/send")
 async def send_chat_message(match_id: str, req: ChatRequest, user_id: str = Depends(get_current_user_id)):
     """Send a message. Auto-detects YouTube links and stores rich metadata."""
+    from agent.safety import ensure_not_suspended, ensure_pair_not_blocked
+
+    ensure_not_suspended(user_id)
     match = fetch_query("SELECT * FROM Matches WHERE id = ? AND (user1_id = ? OR user2_id = ?)", (match_id, user_id, user_id))
     if not match:
         raise HTTPException(status_code=403, detail="Not part of this match")
+    other_user_id = match[0]["user2_id"] if match[0]["user1_id"] == user_id else match[0]["user1_id"]
+    ensure_pair_not_blocked(user_id, other_user_id)
     if match[0]["status"] == "removed":
         raise HTTPException(status_code=403, detail="This connection has been removed. Chat is read-only.")
     if match[0]["status"] not in ("accepted", "in_progress", "completed", "removed"):

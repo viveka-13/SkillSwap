@@ -56,11 +56,13 @@ def fetch_user_profile(state: MatchState) -> MatchState:
 def semantic_matching(state: MatchState) -> MatchState:
     # Find users who OFFER the skill the current user NEEDS
     offered_matches = match_skills.invoke({"skill_name": state["needed_skill"], "type_needed": "offered"})
+    from agent.safety import get_blocked_user_ids
+    blocked_user_ids = get_blocked_user_ids(state["user_id"])
     
     # We should fetch their profiles
     matched_users = []
     for uid in offered_matches:
-        if uid == state["user_id"]: continue
+        if uid == state["user_id"] or uid in blocked_user_ids: continue
         rows = fetch_query(
             """SELECT id, name, city, lat, lon, trust_score,
                       skill_quality_score, reliability_score,
