@@ -589,7 +589,7 @@
       <div class="nav-item active" onclick="switchTab('dashboard', this)">📊 Dashboard</div>
       <div class="nav-item" onclick="switchTab('match', this)">🔍 AI Matchmaking</div>
       <div class="nav-item" onclick="switchTab('chat', this)">💬 Messages</div>
-      <div class="nav-item" onclick="switchTab('admin', this); loadFraudFlags();">🛡️ Admin Panel</div>
+      <div class="nav-item" onclick="switchTab('admin', this); loadAdminReports();">🛡️ Admin Panel</div>
       <div class="nav-item" onclick="switchTab('events', this); loadEventsTab();">🎟️ Events</div>
       <div class="nav-bottom">
         
@@ -602,6 +602,7 @@
     </div>
 
     <div class="main-content">
+      <div id="suspendedBanner" class="hidden" role="status" style="padding:14px 18px; margin-bottom:16px; border:1px solid var(--danger); border-radius:10px; background:rgba(220,38,38,0.08); color:var(--danger); font-weight:600;"></div>
       
       <!-- DASHBOARD -->
       <div id="tab-dashboard" class="tab-content">
@@ -656,6 +657,10 @@
           <p class="section-title">Your Skills Profile</p>
           <p style="margin-bottom:8px;"><strong>I Offer:</strong> <span id="dashOffered" style="color:var(--text-muted);"></span></p>
           <p><strong>I Need:</strong> <span id="dashNeeded" style="color:var(--text-muted);"></span></p>
+        </div>
+        <div class="card" style="margin-top:16px;">
+          <p class="section-title">Settings · Blocked users</p>
+          <div id="blockedUsersList"><span style="color:var(--text-muted);">Loading…</span></div>
         </div>
         <div class="card pending-card">
           <p class="section-title">📨 Incoming Requests</p>
@@ -725,6 +730,8 @@
             <div class="chat-header" style="display:flex; justify-content:space-between; align-items:center;">
               <div><span style="font-size:1.3rem;">💬</span> Chat with <span id="chatPartnerName" style="color: var(--primary);">User</span></div>
               <div style="display:flex; gap: 8px;">
+                <button class="btn-call" onclick="reportTarget('user', activePartnerId, document.getElementById('chatPartnerName').innerText)" title="Report user">Report</button>
+                <button class="btn-call" onclick="blockUser(activePartnerId)" title="Block user">Block</button>
                 <button class="btn-call" onclick="removeConnection()" title="Remove Connection" aria-label="Remove connection">⛔</button>
                 <button class="btn-call" onclick="clearChat()" title="Clear Chat (for me)">🧹</button>
                 <button class="btn-call" onclick="toggleNotesPanel()" title="Shared Notes">📝</button>
@@ -952,6 +959,22 @@
         <h1 style="margin-bottom: 8px;">Admin Control Panel</h1>
         <p style="color: var(--text-muted); margin-bottom: 24px;">Manage platform integrity and abuse reports.</p>
         
+        <div class="card">
+          <div style="display:flex; gap:8px; margin-bottom:16px;">
+            <button onclick="loadAdminReports()" style="width:auto;">Reports</button>
+            <button onclick="loadFraudFlags()" style="width:auto; background:var(--sidebar-bg); color:var(--text-main);">Fraud flags</button>
+          </div>
+          <div style="display:flex; gap:8px; margin-bottom:12px; flex-wrap:wrap;">
+            <select id="reportStatusFilter" onchange="loadAdminReports()" style="width:auto; margin:0;">
+              <option value="">All statuses</option><option value="open">Open</option><option value="reviewing">Reviewing</option><option value="actioned">Actioned</option><option value="dismissed">Dismissed</option>
+            </select>
+            <select id="reportReasonFilter" onchange="loadAdminReports()" style="width:auto; margin:0;">
+              <option value="">All reasons</option><option value="harassment">Harassment</option><option value="spam">Spam</option><option value="scam_or_fraud">Scam or fraud</option><option value="unsafe_meetup">Unsafe meetup</option><option value="inappropriate_content">Inappropriate content</option><option value="fake_profile">Fake profile</option><option value="other">Other</option>
+            </select>
+            <button onclick="loadAdminReports()" style="width:auto;">Refresh reports</button>
+          </div>
+          <div id="adminReportsContainer"><p style="color:var(--text-muted);">Open Reports to load reports.</p></div>
+        </div>
         <div class="card pending-card">
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px;">
             <p class="section-title" style="margin:0;">🚨 Active Fraud Flags</p>
@@ -959,6 +982,23 @@
           </div>
           <div id="adminFlagsContainer">
             <p style="color:var(--text-muted);">Loading flags...</p>
+          </div>
+        </div>
+      </div>
+
+      <div id="reportModal" class="upload-progress hidden" style="z-index:1200; padding:20px;" onclick="if(event.target===this) closeReportModal()">
+        <div class="card" style="max-width:440px; width:100%; padding:24px;">
+          <h2 style="margin-top:0;">Report <span id="reportTargetName"></span></h2>
+          <p style="font-size:0.85rem; color:var(--text-muted);">Reports are reviewed by the SkillSwap team. Your identity is not shown to the reported person.</p>
+          <label for="reportReason">Reason</label>
+          <select id="reportReason" style="width:100%; margin:0 0 12px;">
+            <option value="harassment">Harassment</option><option value="spam">Spam</option><option value="scam_or_fraud">Scam or fraud</option><option value="unsafe_meetup">Unsafe meetup</option><option value="inappropriate_content">Inappropriate content</option><option value="fake_profile">Fake profile</option><option value="other">Other</option>
+          </select>
+          <label for="reportDetails">Details (optional, max 500 characters)</label>
+          <textarea id="reportDetails" maxlength="500" rows="3" style="width:100%; resize:vertical;"></textarea>
+          <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;">
+            <button onclick="closeReportModal()" style="width:auto; background:var(--sidebar-bg); color:var(--text-main);">Cancel</button>
+            <button onclick="submitReport()" style="width:auto;">Submit report</button>
           </div>
         </div>
       </div>
@@ -1129,6 +1169,7 @@
   let token = localStorage.getItem('token');
   let currentUserId = null;
   let activeMatchId = null;
+  let activeReportTarget = null;
   let chatPollInterval = null;
 
   // Voice recording state
@@ -1467,6 +1508,14 @@
     loadCompletedExchangesForRating();
     loadYourTrust(currentUserId);
     loadGamificationProfile();
+    loadBlockedUsers();
+    const suspendedBanner = document.getElementById('suspendedBanner');
+    if (data.user.moderation_status === 'suspended') {
+      suspendedBanner.textContent = `Account suspended: ${data.user.moderation_note || 'Your account is suspended pending review.'}`;
+      suspendedBanner.classList.remove('hidden');
+    } else {
+      suspendedBanner.classList.add('hidden');
+    }
   }
 
   async function loadYourTrust(uid) {
@@ -1745,7 +1794,7 @@
           <!-- Profile Metadata (Secondary Element) -->
           <div class="flex justify-between items-center" style="margin-bottom:12px;">
             <div>
-              <h3 style="margin:0; font-size:1.1rem; color: var(--text-muted);">${m.name} <span style="font-size:0.85rem; font-weight:400;">(${m.city})</span></h3>
+              <h3 style="margin:0; font-size:1.1rem; color: var(--text-muted);">${escapeHtml(m.name)} <span style="font-size:0.85rem; font-weight:400;">(${escapeHtml(m.city || '')})</span></h3>
               <p style="margin:4px 0 0; font-size:0.85rem; color:var(--text-muted);">&#128205; ${m.distance == null ? DISTANCE_UNKNOWN_LABEL : formatDistanceKm(m.distance)} &nbsp;|&nbsp; &#128302; ${formatSplitTrustHtml(m)}</p>
             </div>
             <div class="match-score" style="font-size: 1.1rem; padding: 4px 10px;">${m.compatibility_score}%</div>
@@ -1768,6 +1817,8 @@
           </div>
 
           <div style="text-align:right; margin-top:16px;">
+            <button onclick="reportTarget('user','${m.id}')" style="width:auto; background:var(--sidebar-bg); color:var(--text-main);">&#128681; Report</button>
+            <button onclick="blockUser('${m.id}')" style="width:auto; background:var(--danger);">&#128683; Block</button>
             <button onclick="sendRequest('${m.id}',${m.compatibility_score},'${sr}',this)" style="width:auto;">&#129309; Request Exchange</button>
           </div>`;
         c.appendChild(div);
@@ -1782,7 +1833,11 @@
       body: JSON.stringify({ matched_user_id: uid, compatibility_score: score, ai_reasoning: reasoning })
     });
     if (res.ok) { btn.innerText = "✅ Sent!"; btn.style.background = "var(--success)"; toast("Request sent!"); }
-    else { btn.disabled = false; btn.innerText = "💬 Request Exchange"; }
+    else {
+      const data = await res.json().catch(() => ({}));
+      btn.disabled = false; btn.innerText = "💬 Request Exchange";
+      toast(data.detail || "Could not send request.");
+    }
   }
 
 
@@ -2045,6 +2100,9 @@ async function loadChatRooms() {
             <button onclick="deleteMessage('${m.match_id}', '${m.id}', 'for_me', '${menuId}')">🗑 Delete for Me</button>
             ${canDeleteForEveryone ? '<button class="danger" onclick="deleteMessage(\'' + m.match_id + '\', \'' + m.id + '\', \'for_everyone\', \'' + menuId + '\')">🗑 Delete for Everyone</button>' : ''}
           </div>` : '';
+        const reportMsgHtml = !isMine && m.msg_type === 'text'
+          ? `<button onclick="reportTarget('message','${m.id}','message')" style="width:auto; padding:3px 8px; font-size:0.72rem; background:transparent; color:var(--text-muted);">&#128681; Report</button>`
+          : '';
 
         // ===== CALL LOG =====
         if (m.msg_type === 'call_log') {
@@ -2157,6 +2215,7 @@ async function loadChatRooms() {
           <div class="msg-wrapper ${cls}">
             ${msgMenuHtml}
             <div class="message ${cls}">${m.content}</div>
+            ${reportMsgHtml}
             <div class="msg-time">${time}</div>
           </div>`;
       }).join('');
@@ -3633,6 +3692,164 @@ async function loadChatRooms() {
     document.getElementById('eventDetailModal').classList.add('hidden');
     stopEventChatPolling();
     activeEventDetail = null;
+  }
+
+  function reportTarget(targetType, targetId, targetLabel = 'this content') {
+    activeReportTarget = { target_type: targetType, target_id: targetId };
+    document.getElementById('reportTargetName').textContent = targetLabel;
+    document.getElementById('reportReason').value = 'harassment';
+    document.getElementById('reportDetails').value = '';
+    document.getElementById('reportModal').classList.remove('hidden');
+  }
+
+  function closeReportModal() {
+    document.getElementById('reportModal').classList.add('hidden');
+    activeReportTarget = null;
+  }
+
+  async function submitReport() {
+    if (!activeReportTarget) return;
+    try {
+      const res = await fetch('/api/reports', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token},
+        body: JSON.stringify({
+          ...activeReportTarget,
+          reason: document.getElementById('reportReason').value,
+          details: document.getElementById('reportDetails').value.trim() || null
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Report could not be submitted.');
+      closeReportModal();
+      toast('Report submitted for review.');
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  async function blockUser(userId) {
+    if (!userId || !confirm('Block this person? They will be hidden from your matches and events, and any active exchange between you will be cancelled and refunded.')) return;
+    try {
+      const res = await fetch('/api/blocks', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token},
+        body: JSON.stringify({blocked_user_id: userId})
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Could not block this person.');
+      toast('User blocked.');
+      loadBlockedUsers();
+      loadChatRooms();
+      if (activeEventDetail) {
+        closeEventModal();
+        filterEvents();
+      }
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  async function loadBlockedUsers() {
+    const container = document.getElementById('blockedUsersList');
+    if (!container || !token) return;
+    try {
+      const res = await fetch('/api/blocks', {headers: {'Authorization': 'Bearer ' + token}});
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Could not load blocked users.');
+      if (!data.blocks.length) {
+        container.innerHTML = '<span style="color:var(--text-muted);">No blocked users.</span>';
+        return;
+      }
+      container.innerHTML = data.blocks.map(user => `
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 0; border-top:1px solid var(--border);">
+          <span>${escapeHtml(user.name)}</span>
+          <button onclick="unblockUser('${user.user_id}')" style="width:auto; padding:5px 10px;">Unblock</button>
+        </div>`).join('');
+    } catch (error) {
+      container.textContent = error.message;
+    }
+  }
+
+  async function unblockUser(userId) {
+    try {
+      const res = await fetch(`/api/blocks/${userId}`, {method:'DELETE', headers:{'Authorization':'Bearer ' + token}});
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Could not unblock this person.');
+      toast('User unblocked.');
+      loadBlockedUsers();
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  async function loadAdminReports() {
+    const container = document.getElementById('adminReportsContainer');
+    if (!container) return;
+    const query = new URLSearchParams();
+    const status = document.getElementById('reportStatusFilter').value;
+    const reason = document.getElementById('reportReasonFilter').value;
+    if (status) query.set('status', status);
+    if (reason) query.set('reason', reason);
+    try {
+      const res = await fetch(`/api/admin/reports?${query}`, {headers:{'Authorization':'Bearer ' + token}});
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Could not load reports.');
+      if (!data.reports.length) {
+        container.innerHTML = '<p style="color:var(--text-muted);">No reports match these filters.</p>';
+        return;
+      }
+      container.innerHTML = data.reports.map(report => `
+        <article class="card" style="margin:12px 0; border-left:4px solid ${report.priority === 'high' ? 'var(--danger)' : 'var(--primary)'};">
+          <div style="display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+            <strong>${escapeHtml(report.reported_user_name)}</strong>
+            <span>${escapeHtml(report.status)} · ${escapeHtml(report.reason)} ${report.priority === 'high' ? '· Priority review' : ''}</span>
+          </div>
+          <p>Reporter: ${escapeHtml(report.reporter_name)} · ${report.other_open_reports} other open report(s)</p>
+          <p><strong>Evidence:</strong> ${escapeHtml(report.evidence_snapshot || '(no snapshot)')}</p>
+          <p><strong>Details:</strong> ${escapeHtml(report.details || '(none)')}</p>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            ${['dismiss','warn','suspend','none'].map(action => `<button onclick="resolveAdminReport('${report.id}','${action}')" style="width:auto; padding:6px 10px;">${action[0].toUpperCase()+action.slice(1)}</button>`).join('')}
+            <button onclick="unsuspendUser('${report.reported_user_id}')" style="width:auto; padding:6px 10px; background:var(--sidebar-bg); color:var(--text-main);">Unsuspend</button>
+          </div>
+        </article>`).join('');
+    } catch (error) {
+      container.textContent = error.message;
+    }
+  }
+
+  async function resolveAdminReport(reportId, action) {
+    const adminNote = action === 'suspend'
+      ? prompt('Enter the required suspension reason/note:')
+      : (action === 'warn' ? (prompt('Optional note for this warning:') || '') : '');
+    if (action === 'suspend' && !adminNote?.trim()) return;
+    try {
+      const res = await fetch(`/api/admin/reports/${reportId}/resolve`, {
+        method:'POST',
+        headers:{'Content-Type':'application/json','Authorization':'Bearer ' + token},
+        body:JSON.stringify({action, admin_note:adminNote || null})
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Could not resolve report.');
+      toast('Report reviewed.');
+      loadAdminReports();
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  async function unsuspendUser(userId) {
+    try {
+      const res = await fetch(`/api/admin/users/${userId}/unsuspend`, {
+        method:'POST', headers:{'Authorization':'Bearer ' + token}
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Could not unsuspend user.');
+      toast('Account unsuspended.');
+      loadAdminReports();
+    } catch (error) {
+      toast(error.message);
+    }
   }
 
   async function joinEventAction(eventId) {

@@ -43,10 +43,11 @@ def ensure_not_suspended(user_id: str) -> None:
 
 def suspension_message(user_id: str) -> str:
     rows = fetch_query(
-        "SELECT moderation_status FROM Users WHERE id = ?", (user_id,)
+        "SELECT moderation_status, moderation_note FROM Users WHERE id = ?", (user_id,)
     )
     if rows and rows[0].get("moderation_status") == "suspended":
-        return "Account suspended: your account is suspended pending review."
+        reason = rows[0].get("moderation_note") or "your account is suspended pending review."
+        return f"Account suspended: {reason}"
     return SUSPENDED_MESSAGE
 
 
@@ -424,8 +425,7 @@ def list_reports(status: str | None, reason: str | None, limit: int, offset: int
         JOIN Users reporter ON reporter.id = r.reporter_id
         JOIN Users reported ON reported.id = r.reported_user_id
         {where}
-        ORDER BY CASE r.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,
-                 r.created_at DESC
+        ORDER BY r.created_at DESC
         LIMIT ? OFFSET ?
         """,
         (*params, min(max(limit, 1), 100), max(offset, 0)),
@@ -524,8 +524,8 @@ def resolve_report(
             )
         elif action == "suspend":
             conn.execute(
-                "UPDATE Users SET moderation_status = 'suspended', moderation_note = 'Suspended pending review.' WHERE id = ?",
-                (current[1],),
+                "UPDATE Users SET moderation_status = 'suspended', moderation_note = ? WHERE id = ?",
+                (admin_note, current[1]),
             )
         conn.execute("COMMIT")
     except HTTPException:
@@ -538,7 +538,13 @@ def resolve_report(
         conn.close()
 
     if action == "suspend":
-        _cancel_open_hosted_events(report["reported_user_id"])
+        try:
+            _cancel_open_hosted_events(report["reported_user_id"])
+        except Exception:
+            logger.exception(
+                "Could not cancel all hosted events for suspended user %s",
+                report["reported_user_id"],
+            )
     if action in {"warn", "suspend"}:
         _notify_user(
             report["reported_user_id"],
