@@ -123,6 +123,28 @@ def _resolve_target(reporter_id: str, target_type: str, target_id: str) -> tuple
             (target_id,),
         )
         if not rows:
+            rows = fetch_query(
+                """
+                SELECT vm.id, vm.sender_id, vm.original_text AS content,
+                       m.user1_id, m.user2_id
+                FROM VoiceMessages vm
+                JOIN Matches m ON m.id = vm.match_id
+                WHERE vm.id = ?
+                """,
+                (target_id,),
+            )
+        if not rows:
+            rows = fetch_query(
+                """
+                SELECT y.id, y.sender_id, y.title AS content, y.match_id,
+                       m.user1_id, m.user2_id
+                FROM YoutubeLinks y
+                JOIN Matches m ON m.id = y.match_id
+                WHERE y.id = ?
+                """,
+                (target_id,),
+            )
+        if not rows:
             raise HTTPException(status_code=404, detail="Report target not found.")
         row = rows[0]
         if reporter_id not in (row["user1_id"], row["user2_id"]):
@@ -369,6 +391,13 @@ def block_user(blocker_id: str, blocked_id: str) -> dict:
             "An exchange was cancelled and any held credits were refunded.",
             "Exchange update",
         )
+    try:
+        from agent.trust import recompute_trust
+
+        for participant_id in cancelled_partners | {blocker_id}:
+            recompute_trust(participant_id, "exchange cancelled after blocking")
+    except Exception:
+        logger.exception("Could not refresh trust after block cancellation")
     return {"status": "blocked"}
 
 
@@ -517,15 +546,15 @@ def resolve_report(
                 """
                 UPDATE Users SET
                     moderation_status = CASE WHEN moderation_status = 'suspended' THEN 'suspended' ELSE 'warned' END,
-                    moderation_note = CASE WHEN moderation_status = 'suspended' THEN moderation_note ELSE 'A moderation warning was issued.' END
+                    moderation_note = CASE WHEN moderation_status = 'suspended' THEN moderation_note ELSE 'An administrator issued a moderation warning.' END
                 WHERE id = ?
                 """,
                 (current[1],),
             )
         elif action == "suspend":
             conn.execute(
-                "UPDATE Users SET moderation_status = 'suspended', moderation_note = ? WHERE id = ?",
-                (admin_note, current[1]),
+                "UPDATE Users SET moderation_status = 'suspended', moderation_note = 'Suspended by an administrator following review. Contact support if you believe this is a mistake.' WHERE id = ?",
+                (current[1],),
             )
         conn.execute("COMMIT")
     except HTTPException:
@@ -537,14 +566,16 @@ def resolve_report(
     finally:
         conn.close()
 
+    cancellation_warning = None
     if action == "suspend":
         try:
             _cancel_open_hosted_events(report["reported_user_id"])
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 "Could not cancel all hosted events for suspended user %s",
                 report["reported_user_id"],
             )
+            cancellation_warning = "Account was suspended, but one or more hosted events could not be cancelled."
     if action in {"warn", "suspend"}:
         _notify_user(
             report["reported_user_id"],
@@ -556,7 +587,10 @@ def resolve_report(
         "We reviewed your report. Thank you for helping keep the community safe.",
         "Report reviewed",
     )
-    return {"status": status, "action": action}
+    result = {"status": status, "action": action}
+    if cancellation_warning:
+        result["warning"] = cancellation_warning
+    return result
 
 
 def unsuspend_user(user_id: str) -> dict:

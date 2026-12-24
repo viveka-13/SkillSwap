@@ -1193,9 +1193,14 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 @app.post("/api/chat/{match_id}/upload")
 async def upload_file_to_chat(match_id: str, req: FileUploadRequest, user_id: str = Depends(get_current_user_id)):
     """Upload a file (doc, pdf, image) to a chat room via base64."""
+    from agent.safety import ensure_not_suspended, ensure_pair_not_blocked
+
+    ensure_not_suspended(user_id)
     match = fetch_query("SELECT * FROM Matches WHERE id = ? AND (user1_id = ? OR user2_id = ?)", (match_id, user_id, user_id))
     if not match:
         raise HTTPException(status_code=403, detail="Not part of this match")
+    other_user_id = match[0]["user2_id"] if match[0]["user1_id"] == user_id else match[0]["user1_id"]
+    ensure_pair_not_blocked(user_id, other_user_id)
     if match[0]["status"] == "removed":
         raise HTTPException(status_code=403, detail="This connection has been removed. Chat is read-only.")
     if match[0]["status"] not in ("accepted", "in_progress", "completed", "removed"):
@@ -1229,9 +1234,14 @@ os.makedirs(AUDIO_DIR, exist_ok=True)
 @app.post("/api/chat/{match_id}/voice")
 async def upload_voice_message(match_id: str, req: VoiceUploadRequest, user_id: str = Depends(get_current_user_id)):
     """Upload a voice message. Transcribes via Groq Whisper and translates if needed."""
+    from agent.safety import ensure_not_suspended, ensure_pair_not_blocked
+
+    ensure_not_suspended(user_id)
     match = fetch_query("SELECT * FROM Matches WHERE id = ? AND (user1_id = ? OR user2_id = ?)", (match_id, user_id, user_id))
     if not match:
         raise HTTPException(status_code=403, detail="Not part of this match")
+    other_user_id = match[0]["user2_id"] if match[0]["user1_id"] == user_id else match[0]["user1_id"]
+    ensure_pair_not_blocked(user_id, other_user_id)
     if match[0]["status"] == "removed":
         raise HTTPException(status_code=403, detail="This connection has been removed. Chat is read-only.")
     if match[0]["status"] not in ("accepted", "in_progress", "completed", "removed"):

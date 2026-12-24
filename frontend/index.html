@@ -1020,6 +1020,11 @@
       </div>
 
       <h2 id="evModalTitle" style="margin-top:4px; margin-bottom:8px; font-size:1.5rem; line-height:1.2;"></h2>
+      <div style="display:flex; gap:8px; margin-bottom:12px;">
+        <button onclick="reportTarget('event',activeEventDetail?.id,'this event')" style="width:auto; padding:6px 10px; background:var(--sidebar-bg); color:var(--text-main);">Report event</button>
+        <button onclick="reportTarget('user',activeEventDetail?.host?.id,'the event host')" style="width:auto; padding:6px 10px; background:var(--sidebar-bg); color:var(--text-main);">Report host</button>
+        <button onclick="blockUser(activeEventDetail?.host?.id)" style="width:auto; padding:6px 10px; background:var(--danger);">Block host</button>
+      </div>
       
       <div style="display:flex; align-items:center; gap:12px; margin-bottom:16px; padding-bottom:12px; border-bottom:1px solid var(--border);">
         <div style="width:40px; height:40px; border-radius:50%; background:var(--primary); color:white; display:flex; align-items:center; justify-content:center; font-weight:bold; font-size:1.1rem;" id="evModalHostAvatar">H</div>
@@ -2100,7 +2105,7 @@ async function loadChatRooms() {
             <button onclick="deleteMessage('${m.match_id}', '${m.id}', 'for_me', '${menuId}')">🗑 Delete for Me</button>
             ${canDeleteForEveryone ? '<button class="danger" onclick="deleteMessage(\'' + m.match_id + '\', \'' + m.id + '\', \'for_everyone\', \'' + menuId + '\')">🗑 Delete for Everyone</button>' : ''}
           </div>` : '';
-        const reportMsgHtml = !isMine && m.msg_type === 'text'
+        const reportMsgHtml = !isMine && m.msg_type !== 'call_log'
           ? `<button onclick="reportTarget('message','${m.id}','message')" style="width:auto; padding:3px 8px; font-size:0.72rem; background:transparent; color:var(--text-muted);">&#128681; Report</button>`
           : '';
 
@@ -2148,6 +2153,7 @@ async function loadChatRooms() {
           return `
             <div class="msg-wrapper ${cls}">
               ${msgMenuHtml}
+              ${reportMsgHtml}
               <div class="voice-bubble ${cls}">
                 <div class="voice-player">
                   <button class="voice-play-btn" onclick="toggleVoicePlay(this, '/api/audio/${m.filename}')">▶</button>
@@ -2170,6 +2176,7 @@ async function loadChatRooms() {
           return `
             <div class="msg-wrapper ${cls}">
               ${msgMenuHtml}
+              ${reportMsgHtml}
               <a href="${m.url}" target="_blank" class="yt-card ${cls}">
                 <div class="yt-thumb">
                   <img src="${m.thumbnail}" alt="${m.title}" onerror="this.src='data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22320%22 height=%22180%22%3E%3Crect fill=%22%23222%22 width=%22320%22 height=%22180%22/%3E%3Ctext fill=%22%23999%22 x=%2250%25%22 y=%2250%25%22 text-anchor=%22middle%22 dy=%22.3em%22 font-size=%2216%22%3EVideo%3C/text%3E%3C/svg%3E'">
@@ -2197,6 +2204,7 @@ async function loadChatRooms() {
             return `
               <div class="msg-wrapper ${cls}">
                 ${msgMenuHtml}
+                ${reportMsgHtml}
                 <a href="/api/files/${meta.stored_as}" target="_blank" download="${meta.filename}" class="file-bubble ${cls}" style="text-decoration:none;">
                   <div class="file-icon">${icon}</div>
                   <div class="file-info">
@@ -3373,6 +3381,7 @@ async function loadChatRooms() {
           msgDiv.innerHTML = `
             ${!m.is_me ? `<div style="font-size:0.75rem; font-weight:bold; color:var(--primary); margin-bottom:2px;">${escapeHtml(m.sender_name)}</div>` : ''}
             <div>${escapeHtml(m.content)}</div>
+            ${!m.is_me ? `<div style="display:flex; gap:6px; justify-content:flex-start; margin-top:4px;"><button onclick="reportTarget('event_message','${m.id}','this event message')" style="width:auto; padding:2px 6px; font-size:0.68rem;">Report</button><button onclick="blockUser('${m.sender_id}')" style="width:auto; padding:2px 6px; font-size:0.68rem; background:var(--danger);">Block</button></div>` : ''}
             <div style="font-size:0.7rem; opacity:0.7; text-align:right; margin-top:2px;">${timeStr}</div>
           `;
           container.appendChild(msgDiv);
@@ -3560,6 +3569,7 @@ async function loadChatRooms() {
           if (p.status === 'attended') stColor = '#1565c0';
           return `<span class="badge" style="background:var(--card-bg); border:1px solid var(--border); font-size:0.8rem;">
             ${escapeHtml(p.name)} <span style="color:${stColor}; font-weight:bold;">(${p.status}${p.waitlist_position ? ' #' + p.waitlist_position : ''})</span>
+            ${p.user_id !== currentUserId ? `<button onclick="reportTarget('user','${p.user_id}','this participant')" style="width:auto; padding:2px 5px; font-size:0.68rem;">Report</button><button onclick="blockUser('${p.user_id}')" style="width:auto; padding:2px 5px; font-size:0.68rem; background:var(--danger);">Block</button>` : ''}
           </span>`;
         }).join('');
       } else {

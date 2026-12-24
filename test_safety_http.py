@@ -1,0 +1,452 @@
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import jwt
+import pytest
+from fastapi.testclient import TestClient
+
+import test_support  # noqa: F401
+
+from agent.memory import (
+    create_user_with_skills,
+    delete_user_cascade,
+    fetch_query,
+    run_query,
+)
+from main import SECRET_KEY, app, hash_password
+
+
+@pytest.fixture
+def api():
+    return TestClient(app)
+
+
+@pytest.fixture
+def accounts(monkeypatch):
+    created = []
+
+    def create(name, offered=None, needed=None, moderation_status=None):
+        user_id = str(uuid.uuid4())
+        email = f"{user_id}@safety.test"
+        create_user_with_skills(
+            user_id=user_id,
+            name=name,
+            email=email,
+            password_hash=hash_password("safety-test-password"),
+            city="Hyderabad",
+            lat=17.385,
+            lon=78.4867,
+            bio="Temporary safety integration test user",
+            preferred_language="English",
+            skills_offered=offered or [],
+            offered_level="beginner",
+            skills_needed=needed or [],
+            needed_level="beginner",
+        )
+        if moderation_status:
+            run_query(
+                "UPDATE Users SET moderation_status = ? WHERE id = ?",
+                (moderation_status, user_id),
+            )
+        created.append((user_id, email))
+        return user_id, email
+
+    yield create
+    for user_id, _ in reversed(created):
+        delete_user_cascade(user_id)
+
+
+def auth(user_id):
+    token = jwt.encode({"sub": user_id}, SECRET_KEY, algorithm="HS256")
+    return {"Authorization": f"Bearer {token}"}
+
+
+def add_match(user1, user2, status="in_progress", held=0):
+    match_id = str(uuid.uuid4())
+    run_query(
+        "INSERT INTO Matches (id,user1_id,user2_id,status,credits_held) VALUES (?,?,?,?,?)",
+        (match_id, user1, user2, status, held),
+    )
+    return match_id
+
+
+def add_event(host_id, title="Safety test event", credit_cost=0, status="open"):
+    event_id = str(uuid.uuid4())
+    starts_at = (datetime.now(timezone.utc) + timedelta(days=4)).isoformat()
+    run_query(
+        """
+        INSERT INTO Events
+            (id,host_id,title,description,skill_name,mode,city,starts_at,capacity,credit_cost,status)
+        VALUES (?,?,?,'Temporary test event','Testing','online','Hyderabad',?,5,?,?)
+        """,
+        (event_id, host_id, title, starts_at, credit_cost, status),
+    )
+    return event_id
+
+
+def add_participant(event_id, user_id, status="confirmed", held=0):
+    run_query(
+        "INSERT INTO EventParticipants (id,event_id,user_id,status,credits_held) VALUES (?,?,?,?,?)",
+        (str(uuid.uuid4()), event_id, user_id, status, held),
+    )
+
+
+def test_report_validation_snapshot_deduplication_and_server_resolved_user(api, accounts):
+    reporter, _ = accounts("Reporter")
+    target, _ = accounts("Reported")
+    stranger, _ = accounts("Stranger")
+    match_id = add_match(reporter, target, "completed")
+    message_id = str(uuid.uuid4())
+    run_query(
+        "INSERT INTO Messages (id,match_id,sender_id,content) VALUES (?,?,?,?)",
+        (message_id, match_id, target, "Evidence that survives message deletion"),
+    )
+
+    spoofed = api.post(
+        "/api/reports",
+        headers=auth(reporter),
+        json={
+            "target_type": "message",
+            "target_id": message_id,
+            "reported_user_id": stranger,
+            "reason": "harassment",
+            "details": "Please review this.",
+        },
+    )
+    assert spoofed.status_code == 201
+    report_id = spoofed.json()["report_id"]
+    row = fetch_query("SELECT * FROM Reports WHERE id = ?", (report_id,))[0]
+    assert row["reported_user_id"] == target
+    assert row["evidence_snapshot"] == "Evidence that survives message deletion"
+
+    duplicate = api.post(
+        "/api/reports",
+        headers=auth(reporter),
+        json={"target_type": "message", "target_id": message_id, "reason": "spam"},
+    )
+    assert duplicate.status_code == 409
+    assert api.post(
+        "/api/reports",
+        headers=auth(reporter),
+        json={"target_type": "user", "target_id": reporter, "reason": "other"},
+    ).status_code == 422
+    assert api.post(
+        "/api/reports",
+        headers=auth(reporter),
+        json={"target_type": "user", "target_id": "missing-user", "reason": "other"},
+    ).status_code == 404
+    assert api.post(
+        "/api/reports",
+        headers=auth(stranger),
+        json={"target_type": "message", "target_id": message_id, "reason": "other"},
+    ).status_code == 403
+
+    event_id = add_event(target, "Evidence event title")
+    event_report = api.post(
+        "/api/reports",
+        headers=auth(reporter),
+        json={"target_type": "event", "target_id": event_id, "reason": "unsafe_meetup"},
+    )
+    assert event_report.status_code == 201
+    assert fetch_query(
+        "SELECT evidence_snapshot FROM Reports WHERE id=?",
+        (event_report.json()["report_id"],),
+    )[0]["evidence_snapshot"] == "Evidence event title"
+    add_participant(event_id, reporter)
+    event_message_id = str(uuid.uuid4())
+    run_query(
+        "INSERT INTO EventMessages (id,event_id,sender_id,content) VALUES (?,?,?,?)",
+        (event_message_id, event_id, target, "Group chat evidence snapshot"),
+    )
+    event_message_report = api.post(
+        "/api/reports",
+        headers=auth(reporter),
+        json={
+            "target_type": "event_message",
+            "target_id": event_message_id,
+            "reason": "inappropriate_content",
+        },
+    )
+    assert event_message_report.status_code == 201
+    assert fetch_query(
+        "SELECT evidence_snapshot FROM Reports WHERE id=?",
+        (event_message_report.json()["report_id"],),
+    )[0]["evidence_snapshot"] == "Group chat evidence snapshot"
+
+
+def test_dismissed_reports_become_low_priority(api, accounts, monkeypatch):
+    reporter, _ = accounts("Frequent Reporter")
+    target_ids = [accounts(f"Target {i}")[0] for i in range(7)]
+    admin, _ = accounts("Safety Admin")
+    monkeypatch.setenv("SKILLSWAP_ADMIN_USER_IDS", admin)
+
+    for index in range(5):
+        report = api.post(
+            "/api/reports",
+            headers=auth(reporter),
+            json={"target_type": "user", "target_id": target_ids[index], "reason": "other"},
+        )
+        assert report.status_code == 201
+        resolved = api.post(
+            f"/api/admin/reports/{report.json()['report_id']}/resolve",
+            headers=auth(admin),
+            json={"action": "dismiss"},
+        )
+        assert resolved.status_code == 200
+
+    low_priority = api.post(
+        "/api/reports",
+        headers=auth(reporter),
+        json={"target_type": "user", "target_id": target_ids[5], "reason": "spam"},
+    )
+    assert low_priority.status_code == 201
+    assert fetch_query(
+        "SELECT priority FROM Reports WHERE id=?",
+        (low_priority.json()["report_id"],),
+    )[0]["priority"] == "low"
+
+def test_blocking_hides_matches_blocks_requests_messages_and_refunds(api, accounts, monkeypatch):
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    blocker, _ = accounts(
+        "Blocker",
+        offered=[{"skill_name": "Safety Guitar"}],
+        needed=[{"skill_name": "Safety Cooking"}],
+    )
+    blocked, _ = accounts(
+        "Blocked",
+        offered=[{"skill_name": "Safety Cooking"}],
+        needed=[{"skill_name": "Safety Guitar"}],
+    )
+    match_id = add_match(blocker, blocked, held=5)
+    run_query("UPDATE Users SET wallet_balance=5 WHERE id=?", (blocker,))
+    from agent.trust import recompute_trust
+
+    recompute_trust(blocker, "block test baseline")
+    reliability_before = fetch_query(
+        "SELECT reliability_score FROM Users WHERE id=?", (blocker,)
+    )[0]["reliability_score"]
+    event_id = add_event(blocked)
+
+    response = api.post(
+        "/api/blocks",
+        headers=auth(blocker),
+        json={"blocked_user_id": blocked},
+    )
+    assert response.status_code == 201
+    assert api.get("/api/blocks", headers=auth(blocker)).json()["blocks"][0]["user_id"] == blocked
+
+    match_results = api.post(
+        "/api/matches",
+        headers=auth(blocker),
+        json={"needed_skill": "Safety Cooking", "offered_skill": "Safety Guitar"},
+    )
+    assert match_results.status_code == 200
+    assert blocked not in {match["id"] for match in match_results.json()["matches"]}
+    reverse_match_results = api.post(
+        "/api/matches",
+        headers=auth(blocked),
+        json={"needed_skill": "Safety Guitar", "offered_skill": "Safety Cooking"},
+    )
+    assert reverse_match_results.status_code == 200
+    assert blocker not in {match["id"] for match in reverse_match_results.json()["matches"]}
+
+    exchange_request = api.post(
+        "/api/exchange/request",
+        headers=auth(blocker),
+        json={"matched_user_id": blocked, "compatibility_score": 80, "ai_reasoning": "test"},
+    )
+    assert exchange_request.status_code == 403
+    assert exchange_request.json()["detail"] == "This action is unavailable."
+    message = api.post(
+        f"/api/chat/{match_id}/send",
+        headers=auth(blocker),
+        json={"content": "blocked"},
+    )
+    assert message.status_code == 403
+    assert message.json()["detail"] == "This action is unavailable."
+    assert event_id not in {
+        event["id"]
+        for event in api.get("/api/events", headers=auth(blocker)).json()["events"]
+    }
+    assert api.post(
+        f"/api/events/{event_id}/join", headers=auth(blocker)
+    ).status_code == 403
+
+    state = fetch_query(
+        "SELECT status,credits_held,cancelled_by,cancel_reason FROM Matches WHERE id=?",
+        (match_id,),
+    )[0]
+    assert state == {
+        "status": "cancelled",
+        "credits_held": 0,
+        "cancelled_by": blocker,
+        "cancel_reason": "user blocked",
+    }
+    assert fetch_query("SELECT wallet_balance FROM Users WHERE id=?", (blocker,))[0][
+        "wallet_balance"
+    ] == 10
+    reliability_after = recompute_trust(blocker, "block test")["reliability_score"]
+    assert reliability_after == reliability_before
+    assert api.delete(f"/api/blocks/{blocked}", headers=auth(blocker)).status_code == 200
+
+
+def test_auto_warn_three_reporters_and_hook_failures_are_non_blocking(api, accounts, monkeypatch):
+    target, _ = accounts("Three Reporter Target")
+    reporters = [accounts(f"Reporter {index}")[0] for index in range(3)]
+    admin, _ = accounts("Hook Failure Admin")
+    monkeypatch.setenv("SKILLSWAP_ADMIN_USER_IDS", admin)
+    import agent.fraud
+    import agent.push
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("simulated optional integration failure")
+
+    monkeypatch.setattr(agent.fraud, "create_fraud_flag", fail)
+    monkeypatch.setattr(agent.push, "send_push_to_user", fail)
+    report_ids = []
+    for reporter in reporters:
+        response = api.post(
+            "/api/reports",
+            headers=auth(reporter),
+            json={"target_type": "user", "target_id": target, "reason": "spam"},
+        )
+        assert response.status_code == 201
+        report_ids.append(response.json()["report_id"])
+
+    assert fetch_query(
+        "SELECT moderation_status FROM Users WHERE id=?", (target,)
+    )[0]["moderation_status"] == "warned"
+    assert fetch_query(
+        "SELECT COUNT(*) AS count FROM Reports WHERE id IN (?,?,?)",
+        tuple(report_ids),
+    )[0]["count"] == 3
+    assert fetch_query(
+        "SELECT COUNT(*) AS count FROM FraudFlags WHERE user_id=? AND flag_type='multiple_independent_reports'",
+        (target,),
+    )[0]["count"] == 0
+    resolved = api.post(
+        f"/api/admin/reports/{report_ids[0]}/resolve",
+        headers=auth(admin),
+        json={"action": "warn", "admin_note": "Reviewed"},
+    )
+    assert resolved.status_code == 200
+    assert fetch_query(
+        "SELECT resolution_action FROM Reports WHERE id=?", (report_ids[0],)
+    )[0]["resolution_action"] == "warn"
+
+
+def test_admin_actions_and_suspended_enforcement_refund_event_credits(api, accounts, monkeypatch):
+    reporter, _ = accounts("Suspension Reporter")
+    admin, _ = accounts("Moderation Admin")
+    suspended, suspended_email = accounts("Suspended User")
+    attendee, _ = accounts("Event Attendee")
+    other, _ = accounts("Exchange Partner")
+    monkeypatch.setenv("SKILLSWAP_ADMIN_USER_IDS", admin)
+
+    event_id = add_event(suspended, credit_cost=3)
+    add_participant(event_id, attendee, held=3)
+    run_query("UPDATE Users SET wallet_balance=7 WHERE id=?", (attendee,))
+    match_id = add_match(suspended, other, "completed")
+    report = api.post(
+        "/api/reports",
+        headers=auth(reporter),
+        json={"target_type": "user", "target_id": suspended, "reason": "fake_profile"},
+    ).json()["report_id"]
+
+    assert api.get("/api/admin/reports", headers=auth(reporter)).status_code == 403
+    assert api.get("/api/admin/reports", headers=auth(admin)).status_code == 200
+    assert api.get(
+        f"/api/admin/reports/{report}", headers=auth(admin)
+    ).json()["reporter_id"] == reporter
+    assert api.post(
+        f"/api/admin/reports/{report}/resolve",
+        headers=auth(admin),
+        json={"action": "suspend", "admin_note": "Repeated impersonation reports"},
+    ).status_code == 200
+
+    login = api.post(
+        "/api/auth/login",
+        json={"email": suspended_email, "password": "safety-test-password"},
+    )
+    assert login.status_code == 200
+    suspended_headers = {"Authorization": f"Bearer {login.json()['token']}"}
+    dashboard = api.get("/api/dashboard", headers=suspended_headers)
+    assert dashboard.status_code == 200
+    assert dashboard.json()["user"]["moderation_status"] == "suspended"
+    assert reporter not in str(dashboard.json())
+
+    assert api.post(
+        "/api/exchange/request",
+        headers=suspended_headers,
+        json={"matched_user_id": other, "compatibility_score": 50, "ai_reasoning": "test"},
+    ).status_code == 403
+    create_event = api.post(
+        "/api/events",
+        headers=suspended_headers,
+        json={
+            "title": "Blocked event",
+            "description": "Suspension event check",
+            "skill_name": "Cooking",
+            "mode": "online",
+            "starts_at": (datetime.now(timezone.utc) + timedelta(days=5)).isoformat(),
+            "capacity": 4,
+        },
+    )
+    assert create_event.status_code == 403
+    assert api.post(
+        f"/api/events/{event_id}/join", headers=suspended_headers
+    ).status_code == 403
+    assert api.post(
+        f"/api/chat/{match_id}/send",
+        headers=suspended_headers,
+        json={"content": "should be blocked"},
+    ).status_code == 403
+    assert api.post(
+        f"/api/exchange/{match_id}/rate",
+        headers=suspended_headers,
+        json={"skill_rating": 5},
+    ).status_code == 403
+
+    event_state = fetch_query(
+        "SELECT status FROM Events WHERE id=?", (event_id,)
+    )[0]["status"]
+    attendee_state = fetch_query(
+        "SELECT status,credits_held FROM EventParticipants WHERE event_id=? AND user_id=?",
+        (event_id, attendee),
+    )[0]
+    attendee_balance = fetch_query(
+        "SELECT wallet_balance FROM Users WHERE id=?", (attendee,)
+    )[0]["wallet_balance"]
+    assert event_state == "cancelled"
+    assert attendee_state == {"status": "cancelled", "credits_held": 0}
+    assert attendee_balance == 10
+    assert api.post(
+        f"/api/admin/users/{suspended}/unsuspend", headers=auth(reporter)
+    ).status_code == 403
+    assert api.post(
+        f"/api/admin/users/{suspended}/unsuspend", headers=auth(admin)
+    ).status_code == 200
+    assert fetch_query(
+        "SELECT moderation_status FROM Users WHERE id=?", (suspended,)
+    )[0]["moderation_status"] is None
+
+
+def test_report_limit_counts_rolling_day(api, accounts):
+    reporter, _ = accounts("Rate Limited Reporter")
+    target, _ = accounts("Rate Limit Target")
+    now = datetime.utcnow().isoformat()
+    for index in range(10):
+        run_query(
+            """
+            INSERT INTO Reports
+                (id,reporter_id,target_type,target_id,reported_user_id,reason,status,created_at)
+            VALUES (?,?,'user',?,?, 'other','dismissed',?)
+            """,
+            (str(uuid.uuid4()), reporter, f"past-{index}", target, now),
+        )
+    response = api.post(
+        "/api/reports",
+        headers=auth(reporter),
+        json={"target_type": "user", "target_id": target, "reason": "other"},
+    )
+    assert response.status_code == 429
