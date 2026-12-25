@@ -320,6 +320,12 @@ An autonomous abuse prevention engine (`agent/fraud.py`) running explainable heu
 |---|---|---|
 | `GET` | `/api/admin/fraud-flags` | List all unresolved fraud and abuse alerts (ghosting, cycling) |
 | `POST` | `/api/admin/fraud-flags/{id}/resolve` | Resolve a fraud alert and recalculate user status |
+| `GET` | `/api/admin/reports` | Filter and page through user, message, and event reports |
+| `GET` | `/api/admin/reports/{id}` | View report evidence and review context |
+| `POST` | `/api/admin/reports/{id}/resolve` | Dismiss, warn, suspend, or close a report without action |
+| `POST` | `/api/admin/users/{id}/unsuspend` | Restore a suspended account |
+
+Reporting and blocking endpoints require a JWT: `POST /api/reports`, `POST /api/blocks`, `GET /api/blocks`, and `DELETE /api/blocks/{user_id}`. Configure admin account IDs as a comma-separated `SKILLSWAP_ADMIN_USER_IDS` environment variable; admin routes return 403 for other signed-in accounts.
 
 ---
 

@@ -172,6 +172,15 @@ def test_report_validation_snapshot_deduplication_and_server_resolved_user(api, 
         "SELECT evidence_snapshot FROM Reports WHERE id=?",
         (event_message_report.json()["report_id"],),
     )[0]["evidence_snapshot"] == "Group chat evidence snapshot"
+    assert api.post(
+        "/api/reports",
+        headers=auth(stranger),
+        json={
+            "target_type": "event_message",
+            "target_id": event_message_id,
+            "reason": "other",
+        },
+    ).status_code == 403
 
 
 def test_dismissed_reports_become_low_priority(api, accounts, monkeypatch):
@@ -226,6 +235,7 @@ def test_blocking_hides_matches_blocks_requests_messages_and_refunds(api, accoun
         "SELECT reliability_score FROM Users WHERE id=?", (blocker,)
     )[0]["reliability_score"]
     event_id = add_event(blocked)
+    blocker_event_id = add_event(blocker, title="Blocker's own event")
 
     response = api.post(
         "/api/blocks",
@@ -268,8 +278,15 @@ def test_blocking_hides_matches_blocks_requests_messages_and_refunds(api, accoun
         event["id"]
         for event in api.get("/api/events", headers=auth(blocker)).json()["events"]
     }
+    assert blocker_event_id not in {
+        event["id"]
+        for event in api.get("/api/events", headers=auth(blocked)).json()["events"]
+    }
     assert api.post(
         f"/api/events/{event_id}/join", headers=auth(blocker)
+    ).status_code == 403
+    assert api.post(
+        f"/api/events/{blocker_event_id}/join", headers=auth(blocked)
     ).status_code == 403
 
     state = fetch_query(
@@ -335,17 +352,52 @@ def test_auto_warn_three_reporters_and_hook_failures_are_non_blocking(api, accou
     )[0]["resolution_action"] == "warn"
 
 
+def test_three_independent_reporters_create_watch_flag_and_priority(api, accounts, monkeypatch):
+    target, _ = accounts("Watch Target")
+    reporters = [accounts(f"Independent Reporter {index}")[0] for index in range(3)]
+    for reporter in reporters:
+        response = api.post(
+            "/api/reports",
+            headers=auth(reporter),
+            json={"target_type": "user", "target_id": target, "reason": "spam"},
+        )
+        assert response.status_code == 201
+
+    user = fetch_query(
+        "SELECT moderation_status,fraud_flag FROM Users WHERE id=?", (target,)
+    )[0]
+    assert user == {"moderation_status": "warned", "fraud_flag": "watch"}
+    assert fetch_query(
+        "SELECT COUNT(*) AS count FROM FraudFlags WHERE user_id=? AND flag_type='multiple_independent_reports' AND severity='watch' AND resolved_at IS NULL",
+        (target,),
+    )[0]["count"] == 1
+    admin, _ = accounts("Watch Review Admin")
+    monkeypatch.setenv("SKILLSWAP_ADMIN_USER_IDS", admin)
+    queue = api.get("/api/admin/reports?status=open&reason=spam", headers=auth(admin))
+    assert queue.status_code == 200
+    assert sum(report["priority"] == "high" for report in queue.json()["reports"]) >= 3
+
+
 def test_admin_actions_and_suspended_enforcement_refund_event_credits(api, accounts, monkeypatch):
     reporter, _ = accounts("Suspension Reporter")
     admin, _ = accounts("Moderation Admin")
     suspended, suspended_email = accounts("Suspended User")
     attendee, _ = accounts("Event Attendee")
+    event_host, _ = accounts("Independent Event Host")
     other, _ = accounts("Exchange Partner")
     monkeypatch.setenv("SKILLSWAP_ADMIN_USER_IDS", admin)
 
     event_id = add_event(suspended, credit_cost=3)
     add_participant(event_id, attendee, held=3)
+    second_event_id = add_event(event_host, "Suspended attendee chat event")
+    add_participant(second_event_id, suspended)
     run_query("UPDATE Users SET wallet_balance=7 WHERE id=?", (attendee,))
+    assert fetch_query(
+        "SELECT wallet_balance FROM Users WHERE id=?", (attendee,)
+    )[0]["wallet_balance"] + fetch_query(
+        "SELECT credits_held FROM EventParticipants WHERE event_id=? AND user_id=?",
+        (event_id, attendee),
+    )[0]["credits_held"] == 10
     match_id = add_match(suspended, other, "completed")
     report = api.post(
         "/api/reports",
@@ -397,6 +449,11 @@ def test_admin_actions_and_suspended_enforcement_refund_event_credits(api, accou
         f"/api/events/{event_id}/join", headers=suspended_headers
     ).status_code == 403
     assert api.post(
+        f"/api/events/{second_event_id}/messages",
+        headers=suspended_headers,
+        json={"content": "should be blocked"},
+    ).status_code == 403
+    assert api.post(
         f"/api/chat/{match_id}/send",
         headers=suspended_headers,
         json={"content": "should be blocked"},
@@ -420,6 +477,12 @@ def test_admin_actions_and_suspended_enforcement_refund_event_credits(api, accou
     assert event_state == "cancelled"
     assert attendee_state == {"status": "cancelled", "credits_held": 0}
     assert attendee_balance == 10
+    assert attendee_balance + attendee_state["credits_held"] == 10
+    target_notifications = fetch_query(
+        "SELECT content FROM Notifications WHERE user_id=?", (suspended,)
+    )
+    assert reporter not in str(target_notifications)
+    assert "reporter" not in str(target_notifications).lower()
     assert api.post(
         f"/api/admin/users/{suspended}/unsuspend", headers=auth(reporter)
     ).status_code == 403

@@ -307,7 +307,7 @@ def create_report(
                 (reported_user_id,),
             )
             conn.execute(
-                "UPDATE Reports SET priority = 'high' WHERE reported_user_id = ? AND status IN ('open', 'reviewing') AND created_at >= ?",
+                "UPDATE Reports SET priority = 'high' WHERE reported_user_id = ? AND status IN ('open', 'reviewing') AND priority != 'low' AND created_at >= ?",
                 (reported_user_id, (now - timedelta(days=AUTO_WARN_WINDOW_DAYS)).isoformat()),
             )
         conn.execute("COMMIT")
@@ -576,12 +576,11 @@ def resolve_report(
                 report["reported_user_id"],
             )
             cancellation_warning = "Account was suspended, but one or more hosted events could not be cancelled."
-    if action in {"warn", "suspend"}:
-        _notify_user(
-            report["reported_user_id"],
-            "An administrator reviewed an account concern. Please review the community guidelines.",
-            "Account notice",
-        )
+    _notify_user(
+        report["reported_user_id"],
+        "An administrator reviewed an account concern. Please review the community guidelines.",
+        "Account notice",
+    )
     _notify_user(
         report["reporter_id"],
         "We reviewed your report. Thank you for helping keep the community safe.",
