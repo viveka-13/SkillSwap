@@ -394,7 +394,7 @@ Create a `.env` file in the project root:
 GROQ_API_KEY=gsk_your_groq_api_key_here
 
 # JWT Secret
-SECRET_KEY=your_super_secret_jwt_key_here
+SECRET_KEY=replace_with_generated_secret_at_least_32_characters
 
 # Web Push VAPID Keys (Generate with pywebpush or web-push generate-vapid-keys)
 VAPID_PUBLIC_KEY=your_vapid_public_key_here
@@ -407,6 +407,13 @@ VAPID_CLAIMS_EMAIL=admin@skillswap.local
 > ```bash
 > python -c "from pywebpush import generate_vapid_keys; print(generate_vapid_keys())"
 > ```
+>
+> Generate a strong JWT signing secret with:
+> ```bash
+> python -c "import secrets; print(secrets.token_urlsafe(48))"
+> ```
+> In non-test environments, the app refuses to start unless `SECRET_KEY` is set
+> to at least 32 characters. Keep the generated value private and out of source control.
 
 ### 6. Run the Application
 ```bash

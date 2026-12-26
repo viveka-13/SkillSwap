@@ -1,4 +1,17 @@
 import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+SECRET_KEY = os.getenv("SECRET_KEY")
+if os.environ.get("SKILLSWAP_TEST_MODE") == "1":
+    SECRET_KEY = SECRET_KEY or "skillswap-test-only-signing-key-not-for-production"
+elif not SECRET_KEY or len(SECRET_KEY) < 32:
+    raise RuntimeError(
+        "SECRET_KEY must be set to at least 32 characters in non-test environments. "
+        "Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(48))\""
+    )
+
 import json
 import asyncio
 from typing import Optional, List, Dict, Any
@@ -13,7 +26,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, HTMLResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from dotenv import load_dotenv
 import jwt
 import bcrypt
 
@@ -100,7 +112,6 @@ def groq_whisper_transcribe(audio_bytes: bytes, filename: str = 'audio.webm', de
         return "[Transcription unavailable]", default_lang
 
 
-load_dotenv()
 app = FastAPI()
 
 # Seed gamification badges at startup.
@@ -175,8 +186,6 @@ async def websocket_endpoint(websocket: WebSocket, user_id: str):
                 print(f"WS Msg Error: {e}")
     except WebSocketDisconnect:
         call_manager.disconnect(user_id)
-
-SECRET_KEY = os.getenv("SECRET_KEY", "super-secret-hackathon-key")
 
 def hash_password(password: str) -> str:
     return bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')

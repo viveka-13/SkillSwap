@@ -231,8 +231,12 @@ def test_blocking_hides_matches_blocks_requests_messages_and_refunds(api, accoun
     from agent.trust import recompute_trust
 
     recompute_trust(blocker, "block test baseline")
+    recompute_trust(blocked, "block test baseline")
     reliability_before = fetch_query(
         "SELECT reliability_score FROM Users WHERE id=?", (blocker,)
+    )[0]["reliability_score"]
+    blocked_reliability_before = fetch_query(
+        "SELECT reliability_score FROM Users WHERE id=?", (blocked,)
     )[0]["reliability_score"]
     event_id = add_event(blocked)
     blocker_event_id = add_event(blocker, title="Blocker's own event")
@@ -302,8 +306,13 @@ def test_blocking_hides_matches_blocks_requests_messages_and_refunds(api, accoun
     assert fetch_query("SELECT wallet_balance FROM Users WHERE id=?", (blocker,))[0][
         "wallet_balance"
     ] == 10
+    assert fetch_query(
+        "SELECT wallet_balance FROM Users WHERE id=?", (blocker,)
+    )[0]["wallet_balance"] + state["credits_held"] == 10
     reliability_after = recompute_trust(blocker, "block test")["reliability_score"]
+    blocked_reliability_after = recompute_trust(blocked, "block test")["reliability_score"]
     assert reliability_after == reliability_before
+    assert blocked_reliability_after == blocked_reliability_before
     assert api.delete(f"/api/blocks/{blocked}", headers=auth(blocker)).status_code == 200
 
 
@@ -367,6 +376,7 @@ def test_three_independent_reporters_create_watch_flag_and_priority(api, account
         "SELECT moderation_status,fraud_flag FROM Users WHERE id=?", (target,)
     )[0]
     assert user == {"moderation_status": "warned", "fraud_flag": "watch"}
+    assert user["moderation_status"] != "suspended"
     assert fetch_query(
         "SELECT COUNT(*) AS count FROM FraudFlags WHERE user_id=? AND flag_type='multiple_independent_reports' AND severity='watch' AND resolved_at IS NULL",
         (target,),
@@ -376,6 +386,9 @@ def test_three_independent_reporters_create_watch_flag_and_priority(api, account
     queue = api.get("/api/admin/reports?status=open&reason=spam", headers=auth(admin))
     assert queue.status_code == 200
     assert sum(report["priority"] == "high" for report in queue.json()["reports"]) >= 3
+    assert fetch_query(
+        "SELECT moderation_status FROM Users WHERE id=?", (target,)
+    )[0]["moderation_status"] == "warned"
 
 
 def test_admin_actions_and_suspended_enforcement_refund_event_credits(api, accounts, monkeypatch):
@@ -478,6 +491,14 @@ def test_admin_actions_and_suspended_enforcement_refund_event_credits(api, accou
     assert attendee_state == {"status": "cancelled", "credits_held": 0}
     assert attendee_balance == 10
     assert attendee_balance + attendee_state["credits_held"] == 10
+    assert api.post(
+        f"/api/admin/reports/{report}/resolve",
+        headers=auth(admin),
+        json={"action": "suspend", "admin_note": "Repeated impersonation reports"},
+    ).status_code == 409
+    assert fetch_query(
+        "SELECT wallet_balance FROM Users WHERE id=?", (attendee,)
+    )[0]["wallet_balance"] == 10
     target_notifications = fetch_query(
         "SELECT content FROM Notifications WHERE user_id=?", (suspended,)
     )
@@ -492,6 +513,71 @@ def test_admin_actions_and_suspended_enforcement_refund_event_credits(api, accou
     assert fetch_query(
         "SELECT moderation_status FROM Users WHERE id=?", (suspended,)
     )[0]["moderation_status"] is None
+
+
+def test_warn_and_suspend_never_expose_reporter_to_reported_user(
+    api, accounts, monkeypatch
+):
+    reporter, reporter_email = accounts("Private Reporter")
+    target, target_email = accounts("Private Report Target")
+    admin, _ = accounts("Privacy Review Admin")
+    monkeypatch.setenv("SKILLSWAP_ADMIN_USER_IDS", admin)
+
+    def report_and_resolve(action):
+        created = api.post(
+            "/api/reports",
+            headers=auth(reporter),
+            json={"target_type": "user", "target_id": target, "reason": "other"},
+        )
+        assert created.status_code == 201
+        resolved = api.post(
+            f"/api/admin/reports/{created.json()['report_id']}/resolve",
+            headers=auth(admin),
+            json={"action": action, "admin_note": "Reviewed by administration"},
+        )
+        assert resolved.status_code == 200
+
+    report_and_resolve("warn")
+    report_and_resolve("suspend")
+
+    notifications = fetch_query(
+        "SELECT content FROM Notifications WHERE user_id=?", (target,)
+    )
+    notification_text = str(notifications)
+    assert reporter not in notification_text
+    assert reporter_email not in notification_text
+    assert "private reporter" not in notification_text.lower()
+    assert "we reviewed your report" not in notification_text.lower()
+
+    target_login = api.post(
+        "/api/auth/login",
+        json={"email": target_email, "password": "safety-test-password"},
+    )
+    assert target_login.status_code == 200
+    target_headers = {"Authorization": f"Bearer {target_login.json()['token']}"}
+    endpoints = [
+        ("/api/dashboard", "GET", None),
+        ("/api/exchange/pending", "GET", None),
+        ("/api/exchange/history", "GET", None),
+        ("/api/chat/rooms", "GET", None),
+        ("/api/events", "GET", None),
+        ("/api/events/mine", "GET", None),
+        ("/api/blocks", "GET", None),
+        (f"/api/users/{reporter}/trust", "GET", None),
+        ("/api/admin/reports", "GET", None),
+    ]
+    for path, method, body in endpoints:
+        response = api.request(
+            method, path, headers=target_headers, json=body
+        )
+        if path == "/api/admin/reports":
+            assert response.status_code == 403
+            continue
+        assert response.status_code == 200, (path, response.text)
+        response_text = response.text.lower()
+        assert reporter.lower() not in response_text, path
+        assert reporter_email.lower() not in response_text, path
+        assert "private reporter" not in response_text, path
 
 
 def test_report_limit_counts_rolling_day(api, accounts):
