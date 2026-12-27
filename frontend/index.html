@@ -3195,8 +3195,8 @@ async function loadChatRooms() {
       const res = await fetch('/api/dashboard', { headers: { 'Authorization': 'Bearer ' + token } });
       if (res.ok) {
         const d = await res.json();
-        userWalletBalance = d.wallet_balance || 0;
-        currentUserId = d.id;
+        userWalletBalance = d.user.wallet_balance || 0;
+        currentUserId = d.user.id;
       }
     } catch(e) { console.error("Error loading profile for events:", e); }
 
@@ -3749,6 +3749,7 @@ async function loadChatRooms() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || 'Could not block this person.');
       toast('User blocked.');
+      loadDashboard();
       loadBlockedUsers();
       loadChatRooms();
       if (activeEventDetail) {
