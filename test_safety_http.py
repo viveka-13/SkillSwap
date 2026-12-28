@@ -238,6 +238,12 @@ def test_blocking_hides_matches_blocks_requests_messages_and_refunds(api, accoun
     blocked_reliability_before = fetch_query(
         "SELECT reliability_score FROM Users WHERE id=?", (blocked,)
     )[0]["reliability_score"]
+    reliability_completion_before = api.get(
+        f"/api/users/{blocker}/trust", headers=auth(blocker)
+    ).json()["reliability"]["completion"]["not_completed"]
+    blocked_completion_before = api.get(
+        f"/api/users/{blocked}/trust", headers=auth(blocked)
+    ).json()["reliability"]["completion"]["not_completed"]
     event_id = add_event(blocked)
     blocker_event_id = add_event(blocker, title="Blocker's own event")
 
@@ -313,6 +319,12 @@ def test_blocking_hides_matches_blocks_requests_messages_and_refunds(api, accoun
     blocked_reliability_after = recompute_trust(blocked, "block test")["reliability_score"]
     assert reliability_after == reliability_before
     assert blocked_reliability_after == blocked_reliability_before
+    assert api.get(
+        f"/api/users/{blocker}/trust", headers=auth(blocker)
+    ).json()["reliability"]["completion"]["not_completed"] == reliability_completion_before
+    assert api.get(
+        f"/api/users/{blocked}/trust", headers=auth(blocked)
+    ).json()["reliability"]["completion"]["not_completed"] == blocked_completion_before
     assert api.delete(f"/api/blocks/{blocked}", headers=auth(blocker)).status_code == 200
 
 
