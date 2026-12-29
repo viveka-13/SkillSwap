@@ -1,9 +1,11 @@
 import uuid
+import json
 from datetime import datetime, timedelta, timezone
 
 import jwt
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 import test_support  # noqa: F401
 
@@ -57,7 +59,11 @@ def accounts(monkeypatch):
 
 
 def auth(user_id):
-    token = jwt.encode({"sub": user_id}, SECRET_KEY, algorithm="HS256")
+    token = jwt.encode(
+        {"sub": user_id, "jti": str(uuid.uuid4()), "exp": datetime.utcnow() + timedelta(minutes=30)},
+        SECRET_KEY,
+        algorithm="HS256",
+    )
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -181,6 +187,113 @@ def test_report_validation_snapshot_deduplication_and_server_resolved_user(api, 
             "reason": "other",
         },
     ).status_code == 403
+
+
+def test_websocket_requires_matching_authenticated_identity(api, accounts):
+    user_id, _ = accounts("WebSocket owner")
+    other_id, _ = accounts("WebSocket other")
+    token = jwt.encode(
+        {"sub": user_id, "jti": str(uuid.uuid4()), "exp": datetime.utcnow() + timedelta(minutes=30)},
+        SECRET_KEY,
+        algorithm="HS256",
+    )
+
+    with pytest.raises(WebSocketDisconnect) as unauthenticated:
+        with api.websocket_connect(f"/api/ws/calls/{user_id}"):
+            pass
+    assert unauthenticated.value.code == 1008
+
+    with pytest.raises(WebSocketDisconnect) as mismatched:
+        with api.websocket_connect(
+            f"/api/ws/calls/{other_id}?token={token}"
+        ):
+            pass
+    assert mismatched.value.code == 1008
+
+    with api.websocket_connect(f"/api/ws/calls/{user_id}?token={token}") as socket:
+        socket.close()
+
+
+def test_file_download_requires_match_participation_and_rejects_traversal(
+    api, accounts, monkeypatch, tmp_path
+):
+    import main
+
+    owner, _ = accounts("File owner")
+    participant, _ = accounts("File participant")
+    stranger, _ = accounts("File stranger")
+    match_id = add_match(owner, participant, status="accepted")
+    monkeypatch.setattr(main, "UPLOAD_DIR", str(tmp_path))
+
+    stored_name = f"{uuid.uuid4()}.txt"
+    (tmp_path / stored_name).write_text("private match file", encoding="utf-8")
+    run_query(
+        "INSERT INTO Messages (id,match_id,sender_id,content) VALUES (?,?,?,?)",
+        (
+            str(uuid.uuid4()),
+            match_id,
+            owner,
+            json.dumps(
+                {
+                    "type": "file",
+                    "stored_as": stored_name,
+                    "filename": "notes.txt",
+                    "ext": ".txt",
+                }
+            ),
+        ),
+    )
+
+    owner_response = api.get(f"/api/files/{stored_name}", headers=auth(owner))
+    assert owner_response.status_code == 200
+    assert owner_response.content == b"private match file"
+    assert owner_response.headers["content-disposition"].startswith("attachment;")
+    assert owner_response.headers["x-content-type-options"] == "nosniff"
+    assert api.get(
+        f"/api/files/{stored_name}", headers=auth(participant)
+    ).status_code == 200
+    assert api.get(
+        f"/api/files/{stored_name}", headers=auth(stranger)
+    ).status_code == 403
+    assert api.get(
+        "/api/files/..%5C..%5Cmain.py", headers=auth(stranger)
+    ).status_code == 404
+    assert api.get("/api/files/not-a-generated-name.txt", headers=auth(owner)).status_code == 404
+    assert api.get(f"/api/files/{stored_name}").status_code == 401
+
+
+def test_event_detail_hides_exact_coordinates_and_learning_path_requires_match_member(
+    api, accounts
+):
+    host, _ = accounts("Private event host")
+    viewer, _ = accounts("Private event viewer")
+    outsider, _ = accounts("Private event outsider")
+    event_id = add_event(host)
+    run_query(
+        "UPDATE Events SET mode='in_person',lat=17.385,lon=78.4867,venue_name='Public hall' WHERE id=?",
+        (event_id,),
+    )
+    match_id = add_match(host, viewer, status="accepted")
+    run_query(
+        "INSERT INTO LearningPaths (id,match_id,generated_for_user_id,skill_name,plan_json) VALUES (?,?,?,?,?)",
+        (str(uuid.uuid4()), match_id, host, "Testing", "{}"),
+    )
+
+    public_detail = api.get(f"/api/events/{event_id}", headers=auth(viewer))
+    assert public_detail.status_code == 200
+    assert public_detail.json()["lat"] is None
+    assert public_detail.json()["lon"] is None
+    host_detail = api.get(f"/api/events/{event_id}", headers=auth(host))
+    assert host_detail.status_code == 200
+    assert host_detail.json()["lat"] == 17.385
+    assert host_detail.json()["lon"] == 78.4867
+
+    assert api.get(
+        f"/api/matches/{match_id}/learning-path", headers=auth(outsider)
+    ).status_code == 403
+    assert api.get(
+        f"/api/matches/{match_id}/learning-path", headers=auth(viewer)
+    ).status_code == 200
 
 
 def test_dismissed_reports_become_low_priority(api, accounts, monkeypatch):

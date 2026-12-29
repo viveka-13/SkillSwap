@@ -236,6 +236,23 @@ def init_db():
             FOREIGN KEY (blocker_id) REFERENCES Users(id),
             FOREIGN KEY (blocked_id) REFERENCES Users(id)
         );
+        CREATE TABLE IF NOT EXISTS RefreshTokens (
+            token_hash TEXT PRIMARY KEY,
+            family_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            expires_at TIMESTAMP NOT NULL,
+            revoked_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES Users(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family ON RefreshTokens(family_id);
+        CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user ON RefreshTokens(user_id);
+        CREATE TABLE IF NOT EXISTS RevokedTokens (
+            jti TEXT PRIMARY KEY,
+            expires_at TIMESTAMP NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expiry ON RevokedTokens(expires_at);
     """)
     # Safely add preferred_language to Users if it doesn't exist
     try:
@@ -767,6 +784,7 @@ def delete_user_cascade(user_id: str) -> bool:
             "UserBadges",
             "UserStreaks",
             "PushSubscriptions",
+            "RefreshTokens",
             "Skills",
             "TrustHistory",
         )

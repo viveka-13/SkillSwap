@@ -8,14 +8,12 @@ import jwt
 import test_support  # noqa: F401
 
 from fastapi.testclient import TestClient
-from main import app
+from main import SECRET_KEY, app
 
 client = TestClient(app)
-SECRET_KEY = "super-secret-hackathon-key"
-
 def create_jwt(user_id: str):
     return jwt.encode(
-        {"sub": user_id, "exp": datetime.utcnow() + timedelta(days=1)},
+        {"sub": user_id, "jti": str(uuid.uuid4()), "exp": datetime.utcnow() + timedelta(minutes=30)},
         SECRET_KEY,
         algorithm="HS256"
     )

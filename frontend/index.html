@@ -1172,6 +1172,55 @@
 
 <script>
   let token = localStorage.getItem('token');
+  const nativeFetch = window.fetch.bind(window);
+  let pendingRefresh = null;
+  async function refreshSession() {
+    if (!pendingRefresh) {
+      pendingRefresh = nativeFetch('/api/auth/refresh', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({refresh_token: localStorage.getItem('refresh_token')})
+      }).then(async response => {
+        if (!response.ok) return false;
+        const data = await response.json();
+        localStorage.setItem('token', data.token);
+        localStorage.setItem('refresh_token', data.refresh_token);
+        token = data.token;
+        return true;
+      }).finally(() => { pendingRefresh = null; });
+    }
+    return pendingRefresh;
+  }
+  window.fetch = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input.url;
+    const isAuthRequest = url.includes('/api/auth/login') || url.includes('/api/auth/register') || url.includes('/api/auth/refresh');
+    const originalHeaders = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
+    const storedToken = localStorage.getItem('token');
+    if (!isAuthRequest && storedToken && !originalHeaders.has('Authorization')) {
+      originalHeaders.set('Authorization', 'Bearer ' + storedToken);
+    }
+    const requestInit = {...init, headers: originalHeaders};
+    const makeRequest = () => input instanceof Request ? new Request(input.clone(), requestInit) : input;
+    let response = await nativeFetch(makeRequest(), requestInit);
+    if (response.status !== 401 || isAuthRequest || !localStorage.getItem('refresh_token')) return response;
+    if (!await refreshSession()) {
+      localStorage.removeItem('token');
+      localStorage.removeItem('refresh_token');
+      location.reload();
+      return response;
+    }
+    const retryHeaders = new Headers(requestInit.headers);
+    retryHeaders.set('Authorization', 'Bearer ' + localStorage.getItem('token'));
+    const retryInit = {...requestInit, headers: retryHeaders};
+    if (url.includes('/api/auth/logout') && typeof init.body === 'string') {
+      try {
+        const logoutBody = JSON.parse(init.body);
+        logoutBody.refresh_token = localStorage.getItem('refresh_token');
+        retryInit.body = JSON.stringify(logoutBody);
+      } catch (_) {}
+    }
+    return nativeFetch(makeRequest(), retryInit);
+  };
   let currentUserId = null;
   let activeMatchId = null;
   let activeReportTarget = null;
@@ -1215,7 +1264,19 @@
     else clearInterval(chatPollInterval);
   }
 
-  function logout() { localStorage.removeItem('token'); location.reload(); }
+  async function logout() {
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({refresh_token: localStorage.getItem('refresh_token')})
+      });
+    } finally {
+      localStorage.removeItem('token');
+      localStorage.removeItem('refresh_token');
+      location.reload();
+    }
+  }
 
   function formatFileSize(bytes) {
     if (bytes < 1024) return bytes + ' B';
@@ -1303,7 +1364,7 @@
     const idx = confirmedSkills[type].length - 1;
     const tag = document.createElement('span');
     tag.className = 'skill-tag';
-    tag.innerHTML = skillName + ' <span class="remove-skill" onclick="removeSkill(\'' + type + '\',' + idx + ')">&#10005;</span>';
+    tag.innerHTML = `${escapeHtml(skillName)} <span class="remove-skill" onclick="removeSkill('${type}',${idx})">&#10005;</span>`;
     tag.title = (category ? '[' + category + '] ' : '') + (description || '') + ' (' + level + ')';
     tagsEl.appendChild(tag);
 
@@ -1328,7 +1389,7 @@
     confirmedSkills[type].forEach((s, i) => {
       const tag = document.createElement('span');
       tag.className = 'skill-tag';
-      tag.innerHTML = s.skill_name + ' <span class="remove-skill" onclick="removeSkill(\'' + type + '\',' + i + ')">&#10005;</span>';
+      tag.innerHTML = `${escapeHtml(s.skill_name)} <span class="remove-skill" onclick="removeSkill('${type}',${i})">&#10005;</span>`;
       tag.title = (s.category ? '[' + s.category + '] ' : '') + (s.description || '') + ' (' + s.level + ')';
       tagsEl.appendChild(tag);
     });
@@ -1458,8 +1519,16 @@
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({ email: emailStr, password: pwdStr })
     });
-    if (res.ok) { const json = await res.json(); localStorage.setItem('token', json.token); location.reload(); }
-    else alert("Login failed. Please check your credentials.");
+    if (res.ok) {
+      const json = await res.json();
+      localStorage.setItem('token', json.token);
+      localStorage.setItem('refresh_token', json.refresh_token);
+      location.reload();
+    } else {
+      let error = {detail: "Invalid credentials"};
+      try { error = await res.json(); } catch (_) {}
+      alert(error.detail || "Invalid credentials");
+    }
   }
 
   function formatSplitTrustHtml(obj) {
@@ -1621,7 +1690,7 @@
 
       if (h.already_rated) {
         return `<div style="padding:10px 0; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center;">
-          <span><strong>${escapeHtml(partnerName)}</strong> <span style="color:var(--text-muted); font-size:0.82rem;">${dateStr}</span></span>
+          <span><strong>${escapeHtml(partnerName)}</strong> <span style="color:var(--text-muted); font-size:0.82rem;">${escapeHtml(dateStr)}</span></span>
           <span class="badge" style="background:#e8f5e9; color:#2e7d32;">Rated ✓</span>
         </div>`;
       }
@@ -1653,7 +1722,7 @@
 
       return `<div style="padding:10px 0; border-bottom:1px solid var(--border);">
         <div style="display:flex; justify-content:space-between; align-items:center;">
-          <span><strong>${escapeHtml(partnerName)}</strong> <span style="color:var(--text-muted); font-size:0.82rem;">${dateStr}</span></span>
+          <span><strong>${escapeHtml(partnerName)}</strong> <span style="color:var(--text-muted); font-size:0.82rem;">${escapeHtml(dateStr)}</span></span>
           <button onclick="openExchangeRateForm('${h.match_id}')" style="width:auto; padding:4px 12px; font-size:0.82rem;">${isOpen ? 'Close' : 'Rate'}</button>
         </div>
         ${formHtml}
@@ -1722,7 +1791,7 @@
           actionHtml = `
             <div style="display:flex; gap:8px; align-items:center;">
               <span style="color:#10b981; font-size:0.9rem; font-weight:bold;">You confirmed.</span>
-              <span style="color:var(--text-muted); font-size:0.9rem;">Waiting on ${otherName}...</span>
+              <span style="color:var(--text-muted); font-size:0.9rem;">Waiting on ${escapeHtml(otherName)}...</span>
             </div>`;
         }
       }
@@ -1730,10 +1799,10 @@
       return `
       <div class="card" style="background:#fff8e1; border:1px solid #ffe082; margin-bottom:12px;">
         <div class="flex justify-between items-center">
-          <div><strong>${otherName}</strong> (${p.status === 'pending' ? 'Request pending' : 'In Progress'}) <span class="badge badge-success">${p.compatibility_score}%</span></div>
+          <div><strong>${escapeHtml(otherName)}</strong> (${p.status === 'pending' ? 'Request pending' : 'In Progress'}) <span class="badge badge-success">${Number(p.compatibility_score) || 0}%</span></div>
           ${actionHtml}
         </div>
-        <div class="ai-reasoning">🤖 ${formatReasoningDistance(p.ai_reasoning || '')}</div>
+        <div class="ai-reasoning">🤖 ${escapeHtml(formatReasoningDistance(p.ai_reasoning || ''))}</div>
       </div>
       `;
     }).join('');
@@ -1788,21 +1857,20 @@
       if (json.matches.length === 0) { c.innerHTML = "<p style='color:var(--text-muted);'>No matches found. Try another skill.</p>"; return; }
       json.matches.forEach(m => {
         const div = document.createElement('div'); div.className = "card";
-        const sr = (m.ai_reasoning||'').replace(/'/g,"\\'").replace(/"/g,"&quot;");
                 div.innerHTML = `
           <!-- AI Match Insight (Primary Element) -->
           <div style="margin-bottom:16px; padding-bottom:16px; border-bottom: 1px solid var(--border);">
             <div style="font-size: 0.8rem; font-weight: 700; color: var(--primary); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 6px;">&#10024; AI Match Insight</div>
-            <div style="font-size: 1.25rem; font-weight: 600; color: var(--text); line-height: 1.4;">${formatReasoningDistance(m.ai_reasoning || '')}</div>
+            <div style="font-size: 1.25rem; font-weight: 600; color: var(--text); line-height: 1.4;">${escapeHtml(formatReasoningDistance(m.ai_reasoning || ''))}</div>
           </div>
 
           <!-- Profile Metadata (Secondary Element) -->
           <div class="flex justify-between items-center" style="margin-bottom:12px;">
             <div>
               <h3 style="margin:0; font-size:1.1rem; color: var(--text-muted);">${escapeHtml(m.name)} <span style="font-size:0.85rem; font-weight:400;">(${escapeHtml(m.city || '')})</span></h3>
-              <p style="margin:4px 0 0; font-size:0.85rem; color:var(--text-muted);">&#128205; ${m.distance == null ? DISTANCE_UNKNOWN_LABEL : formatDistanceKm(m.distance)} &nbsp;|&nbsp; &#128302; ${formatSplitTrustHtml(m)}</p>
+              <p style="margin:4px 0 0; font-size:0.85rem; color:var(--text-muted);">&#128205; ${escapeHtml(m.distance_label || (m.distance == null ? DISTANCE_UNKNOWN_LABEL : formatDistanceKm(m.distance)))} &nbsp;|&nbsp; &#128302; ${formatSplitTrustHtml(m)}</p>
             </div>
-            <div class="match-score" style="font-size: 1.1rem; padding: 4px 10px;">${m.compatibility_score}%</div>
+            <div class="match-score" style="font-size: 1.1rem; padding: 4px 10px;">${Number(m.compatibility_score) || 0}%</div>
           </div>
           
           <!-- Skill Breakdown (Secondary Element) -->
@@ -1810,22 +1878,30 @@
             <div style="flex:1; background: #f8f9fa; padding: 10px; border-radius: 8px;">
               <strong style="color:var(--text);">They can teach you:</strong>
               <ul style="margin: 4px 0 0; padding-left: 0; color:var(--text-muted); list-style:none;">
-                ${(m.skills_they_can_teach || []).map(s => `<li>&#10003; ${s}</li>`).join('')}
+                ${(m.skills_they_can_teach || []).map(s => `<li>&#10003; ${escapeHtml(s)}</li>`).join('')}
               </ul>
             </div>
             <div style="flex:1; background: #f0fdf4; padding: 10px; border-radius: 8px; border: 1px solid #dcfce7;">
               <strong style="color:var(--success);">Your skills useful for them:</strong>
               <ul style="margin: 4px 0 0; padding-left: 0; color:var(--success); list-style:none;">
-                ${(m.skills_you_can_help_them_with || []).map(s => `<li>&#10003; ${s}</li>`).join('')}
+                ${(m.skills_you_can_help_them_with || []).map(s => `<li>&#10003; ${escapeHtml(s)}</li>`).join('')}
               </ul>
             </div>
           </div>
 
           <div style="text-align:right; margin-top:16px;">
-            <button onclick="reportTarget('user','${m.id}')" style="width:auto; background:var(--sidebar-bg); color:var(--text-main);">&#128681; Report</button>
-            <button onclick="blockUser('${m.id}')" style="width:auto; background:var(--danger);">&#128683; Block</button>
-            <button onclick="sendRequest('${m.id}',${m.compatibility_score},'${sr}',this)" style="width:auto;">&#129309; Request Exchange</button>
+            <button data-match-action="report" style="width:auto; background:var(--sidebar-bg); color:var(--text-main);">&#128681; Report</button>
+            <button data-match-action="block" style="width:auto; background:var(--danger);">&#128683; Block</button>
+            <button data-match-action="request" style="width:auto;">&#129309; Request Exchange</button>
           </div>`;
+        div.querySelector('[data-match-action="report"]').addEventListener('click', () => reportTarget('user', m.id));
+        div.querySelector('[data-match-action="block"]').addEventListener('click', () => blockUser(m.id));
+        div.querySelector('[data-match-action="request"]').addEventListener('click', event => sendRequest(
+          m.id,
+          Number(m.compatibility_score) || 0,
+          m.ai_reasoning || '',
+          event.currentTarget
+        ));
         c.appendChild(div);
       });
     }
@@ -1859,7 +1935,7 @@
       const badgesEl = document.getElementById('dashBadges');
       if (data.badges && data.badges.length > 0) {
         badgesEl.innerHTML = data.badges.map(b => 
-          `<span class="badge-chip" title="${b.description}"><span class="badge-icon">&#127942;</span> ${b.name}</span>`
+          `<span class="badge-chip" title="${escapeHtml(b.description)}"><span class="badge-icon">&#127942;</span> ${escapeHtml(b.name)}</span>`
         ).join('');
       } else {
         badgesEl.innerHTML = '<span style="color: var(--text-muted); font-size: 0.9rem;">Complete exchanges to earn badges!</span>';
@@ -1878,7 +1954,7 @@
       const newCount = data.badges ? data.badges.length : 0;
       if (typeof window._lastBadgeCount === 'number' && newCount > window._lastBadgeCount) {
         const newest = data.badges[0]; // Most recently awarded (ordered DESC)
-        toast('&#127942; New badge earned: ' + newest.name + '!');
+        toast('🏆 New badge earned: ' + newest.name + '!');
       }
       window._lastBadgeCount = newCount;
       loadGamificationProfile(); // Refresh display
@@ -1890,7 +1966,7 @@
       const res = await fetch('/api/gamification/leaderboard', { headers: {'Authorization': 'Bearer ' + token} });
       if (!res.ok) return;
       const data = await res.json();
-      document.getElementById('leaderboardCity').textContent = '&#128205; ' + (data.city || 'Your City');
+      document.getElementById('leaderboardCity').textContent = '📍 ' + (data.city || 'Your City');
       const tbody = document.getElementById('leaderboardBody');
       if (!data.leaderboard || data.leaderboard.length === 0) {
         tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted); padding:32px;">No users found in this city yet.</td></tr>';
@@ -1902,7 +1978,7 @@
         const medal = u.rank <= 3 ? medals[u.rank] : '';
         return `<tr>
           <td><span class="rank-badge ${rankClass}">${medal || u.rank}</span></td>
-          <td style="font-weight:600;">${u.name}${u.id === currentUserId ? ' <span style="color:var(--primary);font-size:0.8rem;">(You)</span>' : ''}</td>
+          <td style="font-weight:600;">${escapeHtml(u.name)}${u.id === currentUserId ? ' <span style="color:var(--primary);font-size:0.8rem;">(You)</span>' : ''}</td>
           <td>${u.completed_exchanges || 0}</td>
           <td>${formatSplitTrustHtml(u)}</td>
           <td>${u.badge_count || 0} &#127942;</td>
@@ -1945,11 +2021,18 @@ async function loadChatRooms() {
     const c = document.getElementById('roomsContainer');
     if (data.rooms.length === 0) { c.innerHTML = '<div style="padding:24px; color:var(--text-muted); text-align:center; font-size:0.9rem;">No active chats yet. Accept a match first!</div>'; return; }
     c.innerHTML = data.rooms.map(r => `
-      <div class="chat-room-item ${r.match_id === activeMatchId ? 'active' : ''}" onclick="openChat('${r.match_id}', '${r.other_user_name}', '${r.other_user_id}')">
-        <div class="room-name">${r.other_user_name}</div>
-        <div class="room-score">${r.compatibility_score}% Match</div>
+      <div class="chat-room-item ${r.match_id === activeMatchId ? 'active' : ''}" data-match-id="${escapeHtml(r.match_id)}" data-partner-id="${escapeHtml(r.other_user_id)}" data-partner-name="${escapeHtml(r.other_user_name)}">
+        <div class="room-name">${escapeHtml(r.other_user_name)}</div>
+        <div class="room-score">${Number(r.compatibility_score) || 0}% Match</div>
       </div>
     `).join('');
+    c.querySelectorAll('.chat-room-item').forEach(room => {
+      room.addEventListener('click', () => openChat(
+        room.dataset.matchId,
+        room.dataset.partnerName,
+        room.dataset.partnerId
+      ));
+    });
   }
 
   let activePartnerId = null;
@@ -2033,23 +2116,23 @@ async function loadChatRooms() {
       const sessionsHtml = (planData.sessions || []).map(s => `
         <div style="padding:10px; margin-bottom:8px; background:white; border-radius:8px; border:1px solid #e5e7eb;">
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-            <strong style="font-size:0.88rem;">Session ${s.session_number}: ${s.title}</strong>
+            <strong style="font-size:0.88rem;">Session ${escapeHtml(s.session_number)}: ${escapeHtml(s.title)}</strong>
             <span style="font-size:0.75rem; color:var(--text-muted); white-space:nowrap;">⏱ ${s.suggested_duration_minutes} min</span>
           </div>
           <ul style="margin:0; padding-left:18px; font-size:0.82rem; color:var(--text-muted);">
-            ${(s.objectives || []).map(o => `<li>${o}</li>`).join('')}
+            ${(s.objectives || []).map(o => `<li>${escapeHtml(o)}</li>`).join('')}
           </ul>
         </div>
       `).join('');
 
-      const milestonesHtml = (planData.milestones || []).map(m => `<span style="display:inline-block; background:#fef3c7; color:#92400e; padding:3px 10px; border-radius:20px; font-size:0.78rem; margin:3px;">🏆 ${m}</span>`).join('');
+      const milestonesHtml = (planData.milestones || []).map(m => `<span style="display:inline-block; background:#fef3c7; color:#92400e; padding:3px 10px; border-radius:20px; font-size:0.78rem; margin:3px;">🏆 ${escapeHtml(m)}</span>`).join('');
 
       return `
         <div style="flex:1; min-width:280px;">
           <div style="padding:14px; background:white; border-radius:12px; border:1px solid ${color}; box-shadow: 0 2px 8px rgba(0,0,0,0.04);">
             <h4 style="margin:0 0 4px; font-size:0.95rem; color:${color};">${title}</h4>
             <div style="font-size:0.82rem; color:var(--text-muted); margin-bottom:10px;">
-              Skill: <strong>${planData.skill || plan.skill_name}</strong> · Level: <strong>${planData.learner_level || '?'}</strong> · ${planData.estimated_sessions || '?'} sessions
+              Skill: <strong>${escapeHtml(planData.skill || plan.skill_name)}</strong> · Level: <strong>${escapeHtml(planData.learner_level || '?')}</strong> · ${Number(planData.estimated_sessions) || '?'} sessions
             </div>
             ${sessionsHtml}
             ${milestonesHtml ? `<div style="margin-top:8px;"><strong style="font-size:0.82rem;">Milestones:</strong><div style="margin-top:4px;">${milestonesHtml}</div></div>` : ''}
@@ -2161,8 +2244,8 @@ async function loadChatRooms() {
                   <span class="voice-duration">${formatDuration(m.duration || 0)}</span>
                 </div>
                 ${transcript ? `
-                  <div class="voice-transcript" id="vt-${m.id}">
-                    ${m.translation_status === 'completed' && !isMine ? '🌐 ' : ''}${transcript}
+                  <div class="voice-transcript" id="vt-${escapeHtml(m.id)}">
+                    ${m.translation_status === 'completed' && !isMine ? '🌐 ' : ''}${escapeHtml(transcript)}
                   </div>
                   ${showToggle ? `<span class="voice-toggle" onclick="toggleTranscript('${m.id}', '${btoa(encodeURIComponent(transcript))}', '${btoa(encodeURIComponent(altTranscript))}')">View Original</span>` : ''}
                 ` : ''}
@@ -2177,14 +2260,14 @@ async function loadChatRooms() {
             <div class="msg-wrapper ${cls}">
               ${msgMenuHtml}
               ${reportMsgHtml}
-              <a href="${m.url}" target="_blank" class="yt-card ${cls}">
+              <a href="${escapeHtml(m.url)}" target="_blank" rel="noopener noreferrer" class="yt-card ${cls}">
                 <div class="yt-thumb">
-                  <img src="${m.thumbnail}" alt="${m.title}" onerror="this.src='data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22320%22 height=%22180%22%3E%3Crect fill=%22%23222%22 width=%22320%22 height=%22180%22/%3E%3Ctext fill=%22%23999%22 x=%2250%25%22 y=%2250%25%22 text-anchor=%22middle%22 dy=%22.3em%22 font-size=%2216%22%3EVideo%3C/text%3E%3C/svg%3E'">
+                  <img src="${escapeHtml(m.thumbnail)}" alt="${escapeHtml(m.title)}" onerror="this.src='data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22320%22 height=%22180%22%3E%3Crect fill=%22%23222%22 width=%22320%22 height=%22180%22/%3E%3Ctext fill=%22%23999%22 x=%2250%25%22 y=%2250%25%22 text-anchor=%22middle%22 dy=%22.3em%22 font-size=%2216%22%3EVideo%3C/text%3E%3C/svg%3E'">
                   <div class="yt-play-overlay"><div class="yt-play-icon">▶</div></div>
                 </div>
                 <div class="yt-meta">
-                  <div class="yt-title">${m.title || 'YouTube Video'}</div>
-                  <div class="yt-channel">📺 ${m.channel || 'YouTube'}</div>
+                  <div class="yt-title">${escapeHtml(m.title || 'YouTube Video')}</div>
+                  <div class="yt-channel">📺 ${escapeHtml(m.channel || 'YouTube')}</div>
                 </div>
               </a>
               <div class="msg-time">${time}</div>
@@ -2199,17 +2282,17 @@ async function loadChatRooms() {
             const isImg = ['.jpg','.jpeg','.png','.gif'].includes(meta.ext);
             let preview = '';
             if (isImg) {
-              preview = `<img src="/api/files/${meta.stored_as}" style="max-width:240px; border-radius:10px; margin-top:8px; display:block;" alt="${meta.filename}">`;
+              preview = `<img src="/api/files/${escapeHtml(meta.stored_as)}" style="max-width:240px; border-radius:10px; margin-top:8px; display:block;" alt="${escapeHtml(meta.filename)}">`;
             }
             return `
               <div class="msg-wrapper ${cls}">
                 ${msgMenuHtml}
                 ${reportMsgHtml}
-                <a href="/api/files/${meta.stored_as}" target="_blank" download="${meta.filename}" class="file-bubble ${cls}" style="text-decoration:none;">
+                <a href="/api/files/${escapeHtml(meta.stored_as)}" target="_blank" download="${escapeHtml(meta.filename)}" class="file-bubble ${cls}" style="text-decoration:none;">
                   <div class="file-icon">${icon}</div>
                   <div class="file-info">
-                    <div class="file-name">${meta.filename}</div>
-                    <div class="file-size">${formatFileSize(meta.size)}</div>
+                    <div class="file-name">${escapeHtml(meta.filename)}</div>
+                    <div class="file-size">${escapeHtml(formatFileSize(Number(meta.size) || 0))}</div>
                   </div>
                 </a>
                 ${isImg ? `<div style="align-self:${isMine?'flex-end':'flex-start'};">${preview}</div>` : ''}
@@ -2222,7 +2305,7 @@ async function loadChatRooms() {
         return `
           <div class="msg-wrapper ${cls}">
             ${msgMenuHtml}
-            <div class="message ${cls}">${m.content}</div>
+            <div class="message ${cls}">${escapeHtml(m.content)}</div>
             ${reportMsgHtml}
             <div class="msg-time">${time}</div>
           </div>`;
@@ -2250,13 +2333,14 @@ async function loadChatRooms() {
 
   function toggleTranscript(msgId, encodedTranslated, encodedOriginal) {
     const el = document.getElementById('vt-' + msgId);
+    if (!el) return;
     const toggle = el.parentElement.querySelector('.voice-toggle');
-    if (!el || !toggle) return;
+    if (!toggle) return;
     if (toggle.innerText === 'View Original') {
-      el.innerHTML = decodeURIComponent(atob(encodedOriginal));
+      el.textContent = decodeURIComponent(atob(encodedOriginal));
       toggle.innerText = 'View Translated';
     } else {
-      el.innerHTML = '🌐 ' + decodeURIComponent(atob(encodedTranslated));
+      el.textContent = '🌐 ' + decodeURIComponent(atob(encodedTranslated));
       toggle.innerText = 'View Original';
     }
   }
@@ -2418,7 +2502,7 @@ async function loadChatRooms() {
   function initWebSocket() {
     if (!token || ws) return;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(`${protocol}//${window.location.host}/api/ws/calls/${currentUserId}`);
+    ws = new WebSocket(`${protocol}//${window.location.host}/api/ws/calls/${currentUserId}?token=${encodeURIComponent(token)}`);
     ws.onmessage = async (event) => {
       const msg = JSON.parse(event.data);
       handleSignalingData(msg);
@@ -2819,12 +2903,12 @@ async function loadChatRooms() {
               
               if (data.summary_status === 'ready' && data.summary) {
                   const s = data.summary;
-                  let html = `<strong>Summary:</strong> ${s.summary}<br><br>`;
+                  let html = `<strong>Summary:</strong> ${escapeHtml(s.summary)}<br><br>`;
                   if (s.key_points && s.key_points.length > 0) {
-                      html += `<strong>Key Points:</strong><ul style="margin:4px 0; padding-left:20px;">${s.key_points.map(p => `<li>${p}</li>`).join('')}</ul>`;
+                      html += `<strong>Key Points:</strong><ul style="margin:4px 0; padding-left:20px;">${s.key_points.map(p => `<li>${escapeHtml(p)}</li>`).join('')}</ul>`;
                   }
                   if (s.action_items && s.action_items.length > 0) {
-                      html += `<strong>Action Items:</strong><ul style="margin:4px 0; padding-left:20px;">${s.action_items.map(p => `<li>${p}</li>`).join('')}</ul>`;
+                      html += `<strong>Action Items:</strong><ul style="margin:4px 0; padding-left:20px;">${s.action_items.map(p => `<li>${escapeHtml(p)}</li>`).join('')}</ul>`;
                   }
                   if (s.is_partial) {
                       html += `<em style="color:#64748b; font-size:0.75rem;">(Partial transcript due to missing peer audio)</em>`;
@@ -2948,17 +3032,20 @@ async function loadChatRooms() {
           <div style="display:flex; justify-content:space-between; align-items:flex-start;">
             <div>
               <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
-                <strong style="font-size:1.1rem; color: var(--text);">${f.user_name}</strong>
-                <span style="background:${f.severity === 'restricted' ? '#fee2e2' : '#fef3c7'}; color:${f.severity === 'restricted' ? '#991b1b' : '#92400e'}; padding: 2px 8px; border-radius: 12px; font-size: 0.75rem; font-weight: 600; text-transform: uppercase;">${f.severity}</span>
-                <span style="color: var(--text-muted); font-size: 0.85rem;">${f.flag_type}</span>
+                <strong style="font-size:1.1rem; color: var(--text);">${escapeHtml(f.user_name)}</strong>
+                <span style="background:${f.severity === 'restricted' ? '#fee2e2' : '#fef3c7'}; color:${f.severity === 'restricted' ? '#991b1b' : '#92400e'}; padding: 2px 8px; border-radius: 12px; font-size: 0.75rem; font-weight: 600; text-transform: uppercase;">${escapeHtml(f.severity)}</span>
+                <span style="color: var(--text-muted); font-size: 0.85rem;">${escapeHtml(f.flag_type)}</span>
               </div>
-              <p style="margin:0 0 12px 0; color: var(--text); font-size:0.9rem; line-height:1.4;">${f.detail}</p>
-              <div style="color: var(--text-muted); font-size: 0.75rem;">Flagged on: ${new Date(f.created_at).toLocaleString()}</div>
+              <p style="margin:0 0 12px 0; color: var(--text); font-size:0.9rem; line-height:1.4;">${escapeHtml(f.detail)}</p>
+              <div style="color: var(--text-muted); font-size: 0.75rem;">Flagged on: ${escapeHtml(new Date(f.created_at).toLocaleString())}</div>
             </div>
-            <button onclick="resolveFraudFlag('${f.id}')" style="background:var(--success); width:auto; padding:8px 16px;">Resolve</button>
+            <button data-flag-id="${escapeHtml(f.id)}" style="background:var(--success); width:auto; padding:8px 16px;">Resolve</button>
           </div>
         </div>
       `).join('');
+      container.querySelectorAll('[data-flag-id]').forEach(button => {
+        button.addEventListener('click', () => resolveFraudFlag(button.dataset.flagId));
+      });
       
     } catch(e) {
       console.error(e);
@@ -3222,7 +3309,7 @@ async function loadChatRooms() {
         return `
           <div class="card" style="padding:16px; border:1px solid var(--border); display:flex; flex-direction:column; justify-content:space-between; position:relative; overflow:hidden;">
             <div style="background:var(--yellow-soft); color:var(--primary); font-size:0.75rem; font-weight:bold; padding:4px 8px; border-radius:6px; margin-bottom:8px; display:inline-block; align-self:flex-start;">
-              💡 ${ev.reason || 'Recommended'}
+              💡 ${escapeHtml(ev.reason || 'Recommended')}
             </div>
             <h4 style="margin:0 0 6px 0; font-size:1.05rem; line-height:1.3;">${escapeHtml(ev.title)}</h4>
             <div style="font-size:0.85rem; color:var(--text-muted); margin-bottom:12px;">
@@ -3230,11 +3317,12 @@ async function loadChatRooms() {
             </div>
             <div style="display:flex; justify-content:space-between; align-items:center; margin-top:auto;">
               <span style="font-size:0.8rem; color:var(--text-muted);">${ev.spots_left} spots left</span>
-              <button onclick="openEventModal('${ev.id}')" style="width:auto; padding:6px 14px; font-size:0.82rem;">View & Join</button>
+              <button data-event-id="${escapeHtml(ev.id)}" style="width:auto; padding:6px 14px; font-size:0.82rem;">View & Join</button>
             </div>
           </div>
         `;
       }).join('');
+      bindEventCardButtons(container);
     } catch(e) {
       container.innerHTML = '<p style="color:var(--text-muted); font-size:0.9rem;">No recommendations available right now.</p>';
     }
@@ -3265,6 +3353,7 @@ async function loadChatRooms() {
       }
 
       grid.innerHTML = events.map(ev => renderEventCard(ev)).join('');
+      bindEventCardButtons(grid);
     } catch(e) {
       grid.innerHTML = '<p style="color:var(--danger);">Error loading events. Please try again.</p>';
     }
@@ -3323,10 +3412,16 @@ async function loadChatRooms() {
         </div>
         <div style="display:flex; justify-content:space-between; align-items:center; pt:8px; border-top:1px solid var(--border);">
           <span style="font-size:0.8rem; color:var(--text-muted);">${ev.confirmed_count} Confirmed</span>
-          <button onclick="openEventModal('${ev.id}')" style="width:auto; padding:6px 16px; font-size:0.85rem;">View Details</button>
+          <button data-event-id="${escapeHtml(ev.id)}" style="width:auto; padding:6px 16px; font-size:0.85rem;">View Details</button>
         </div>
       </div>
     `;
+  }
+
+  function bindEventCardButtons(container) {
+    container.querySelectorAll('[data-event-id]').forEach(button => {
+      button.addEventListener('click', () => openEventModal(button.dataset.eventId));
+    });
   }
 
   // Event Group Chat Polling state
@@ -3381,9 +3476,21 @@ async function loadChatRooms() {
           msgDiv.innerHTML = `
             ${!m.is_me ? `<div style="font-size:0.75rem; font-weight:bold; color:var(--primary); margin-bottom:2px;">${escapeHtml(m.sender_name)}</div>` : ''}
             <div>${escapeHtml(m.content)}</div>
-            ${!m.is_me ? `<div style="display:flex; gap:6px; justify-content:flex-start; margin-top:4px;"><button onclick="reportTarget('event_message','${m.id}','this event message')" style="width:auto; padding:2px 6px; font-size:0.68rem;">Report</button><button onclick="blockUser('${m.sender_id}')" style="width:auto; padding:2px 6px; font-size:0.68rem; background:var(--danger);">Block</button></div>` : ''}
+            ${!m.is_me ? `<div style="display:flex; gap:6px; justify-content:flex-start; margin-top:4px;"><button data-event-message-id="${escapeHtml(m.id)}" style="width:auto; padding:2px 6px; font-size:0.68rem;">Report</button><button data-block-user-id="${escapeHtml(m.sender_id)}" style="width:auto; padding:2px 6px; font-size:0.68rem; background:var(--danger);">Block</button></div>` : ''}
             <div style="font-size:0.7rem; opacity:0.7; text-align:right; margin-top:2px;">${timeStr}</div>
           `;
+          const reportButton = msgDiv.querySelector('[data-event-message-id]');
+          if (reportButton) {
+            reportButton.addEventListener('click', () => reportTarget(
+              'event_message',
+              reportButton.dataset.eventMessageId,
+              'this event message'
+            ));
+          }
+          const blockButton = msgDiv.querySelector('[data-block-user-id]');
+          if (blockButton) {
+            blockButton.addEventListener('click', () => blockUser(blockButton.dataset.blockUserId));
+          }
           container.appendChild(msgDiv);
         }
         container.scrollTop = container.scrollHeight;
@@ -3569,9 +3676,19 @@ async function loadChatRooms() {
           if (p.status === 'attended') stColor = '#1565c0';
           return `<span class="badge" style="background:var(--card-bg); border:1px solid var(--border); font-size:0.8rem;">
             ${escapeHtml(p.name)} <span style="color:${stColor}; font-weight:bold;">(${p.status}${p.waitlist_position ? ' #' + p.waitlist_position : ''})</span>
-            ${p.user_id !== currentUserId ? `<button onclick="reportTarget('user','${p.user_id}','this participant')" style="width:auto; padding:2px 5px; font-size:0.68rem;">Report</button><button onclick="blockUser('${p.user_id}')" style="width:auto; padding:2px 5px; font-size:0.68rem; background:var(--danger);">Block</button>` : ''}
+            ${p.user_id !== currentUserId ? `<button data-report-user-id="${escapeHtml(p.user_id)}" style="width:auto; padding:2px 5px; font-size:0.68rem;">Report</button><button data-block-user-id="${escapeHtml(p.user_id)}" style="width:auto; padding:2px 5px; font-size:0.68rem; background:var(--danger);">Block</button>` : ''}
           </span>`;
         }).join('');
+        partContainer.querySelectorAll('[data-report-user-id]').forEach(button => {
+          button.addEventListener('click', () => reportTarget(
+            'user',
+            button.dataset.reportUserId,
+            'this participant'
+          ));
+        });
+        partContainer.querySelectorAll('[data-block-user-id]').forEach(button => {
+          button.addEventListener('click', () => blockUser(button.dataset.blockUserId));
+        });
       } else {
         partContainer.innerHTML = '<span style="color:var(--text-muted); font-size:0.85rem;">No attendees confirmed yet.</span>';
       }
@@ -3588,7 +3705,7 @@ async function loadChatRooms() {
         } else {
           checklist.innerHTML = confirmedList.map(p => `
             <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.9rem; margin:0;">
-              <input type="checkbox" class="ev-attendance-chk" value="${p.user_id}" checked style="width:18px; height:18px; margin:0;">
+              <input type="checkbox" class="ev-attendance-chk" value="${escapeHtml(p.user_id)}" checked style="width:18px; height:18px; margin:0;">
               <span>${escapeHtml(p.name)}</span>
             </label>
           `).join('');
@@ -3606,7 +3723,7 @@ async function loadChatRooms() {
         if (ev.my_rating) {
           ratingForm.style.display = 'none';
           ratingSuccess.style.display = 'block';
-          ratingSuccess.innerHTML = `⭐ You rated this event ${ev.my_rating.rating}/5${ev.my_rating.review_text ? ': "' + escapeHtml(ev.my_rating.review_text) + '"' : ''}`;
+          ratingSuccess.innerHTML = `⭐ You rated this event ${Number(ev.my_rating.rating) || 0}/5${ev.my_rating.review_text ? ': "' + escapeHtml(ev.my_rating.review_text) + '"' : ''}`;
         } else {
           ratingForm.style.display = 'block';
           ratingSuccess.style.display = 'none';
@@ -3820,10 +3937,19 @@ async function loadChatRooms() {
           <p><strong>Evidence:</strong> ${escapeHtml(report.evidence_snapshot || '(no snapshot)')}</p>
           <p><strong>Details:</strong> ${escapeHtml(report.details || '(none)')}</p>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
-            ${['dismiss','warn','suspend','none'].map(action => `<button onclick="resolveAdminReport('${report.id}','${action}')" style="width:auto; padding:6px 10px;">${action[0].toUpperCase()+action.slice(1)}</button>`).join('')}
-            <button onclick="unsuspendUser('${report.reported_user_id}')" style="width:auto; padding:6px 10px; background:var(--sidebar-bg); color:var(--text-main);">Unsuspend</button>
+            ${['dismiss','warn','suspend','none'].map(action => `<button data-report-id="${escapeHtml(report.id)}" data-action="${action}" style="width:auto; padding:6px 10px;">${action[0].toUpperCase()+action.slice(1)}</button>`).join('')}
+            <button data-unsuspend-user-id="${escapeHtml(report.reported_user_id)}" style="width:auto; padding:6px 10px; background:var(--sidebar-bg); color:var(--text-main);">Unsuspend</button>
           </div>
         </article>`).join('');
+      container.querySelectorAll('[data-report-id]').forEach(button => {
+        button.addEventListener('click', () => resolveAdminReport(
+          button.dataset.reportId,
+          button.dataset.action
+        ));
+      });
+      container.querySelectorAll('[data-unsuspend-user-id]').forEach(button => {
+        button.addEventListener('click', () => unsuspendUser(button.dataset.unsuspendUserId));
+      });
     } catch (error) {
       container.textContent = error.message;
     }
@@ -4001,6 +4127,7 @@ async function loadChatRooms() {
         hostedContainer.innerHTML = '<p style="color:var(--text-muted); font-size:0.9rem;">You have not hosted any events yet.</p>';
       } else {
         hostedContainer.innerHTML = hostedList.map(ev => renderEventCard(ev)).join('');
+        bindEventCardButtons(hostedContainer);
       }
 
       // Joined
@@ -4009,6 +4136,7 @@ async function loadChatRooms() {
         joinedContainer.innerHTML = '<p style="color:var(--text-muted); font-size:0.9rem;">You have not joined any events yet.</p>';
       } else {
         joinedContainer.innerHTML = joinedList.map(ev => renderEventCard(ev)).join('');
+        bindEventCardButtons(joinedContainer);
       }
     } catch(e) {
       const msg = escapeHtml(e.message || "Error loading events.");
