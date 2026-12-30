@@ -93,7 +93,7 @@ SkillSwap is a full-stack, hyperlocal web application that enables **zero-cost s
 
 ### 1. 🔐 Secure Authentication & AI Skill Profiling
 - **Registration & Location**: Users register with email, password, city, and GPS coordinates (with browser geolocation support).
-- **Security**: Passwords salted and hashed with **Bcrypt**; API protected by **JWT** (24-hour expiry).
+- **Security**: Passwords salted and hashed with **Bcrypt**; API uses 30-minute access tokens and rotating, server-stored refresh tokens (7-day lifetime).
 - **AI-Guided Skill Profiling (`/api/skills/structure-suggestion`)**:
   - Automatically enriches raw skill names (e.g., "Python") into descriptive, context-rich summaries (e.g., *"Offers backend development with FastAPI, async programming, and REST APIs"*).
   - Categorizes skills and generates high-density embeddings stored in **ChromaDB** for accurate semantic retrieval.
@@ -395,6 +395,8 @@ GROQ_API_KEY=gsk_your_groq_api_key_here
 
 # JWT Secret
 SECRET_KEY=replace_with_generated_secret_at_least_32_characters
+ALLOWED_ORIGINS=http://localhost,http://127.0.0.1
+TRUSTED_PROXY=false
 
 # Web Push VAPID Keys (Generate with pywebpush or web-push generate-vapid-keys)
 VAPID_PUBLIC_KEY=your_vapid_public_key_here
@@ -414,6 +416,8 @@ VAPID_CLAIMS_EMAIL=admin@skillswap.local
 > ```
 > In non-test environments, the app refuses to start unless `SECRET_KEY` is set
 > to at least 32 characters. Keep the generated value private and out of source control.
+> `ALLOWED_ORIGINS` is a comma-separated origin allowlist. Enable `TRUSTED_PROXY` only
+> when requests arrive through a proxy you operate; otherwise forwarded IP headers are ignored.
 
 ### 6. Run the Application
 ```bash

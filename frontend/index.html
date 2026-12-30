@@ -2183,13 +2183,13 @@ async function loadChatRooms() {
         const menuId = 'menu-' + m.id;
         const canDeleteForEveryone = isMine && (Date.now() - new Date(m.created_at).getTime()) < 30 * 60 * 1000;
         const msgMenuHtml = m.msg_type !== 'call_log' ? `
-          <button class="msg-menu-btn" onclick="toggleMsgMenu(event, '${menuId}')">⋮</button>
-          <div class="msg-menu-dropdown" id="${menuId}">
-            <button onclick="deleteMessage('${m.match_id}', '${m.id}', 'for_me', '${menuId}')">🗑 Delete for Me</button>
-            ${canDeleteForEveryone ? '<button class="danger" onclick="deleteMessage(\'' + m.match_id + '\', \'' + m.id + '\', \'for_everyone\', \'' + menuId + '\')">🗑 Delete for Everyone</button>' : ''}
+          <button class="msg-menu-btn" data-toggle-menu="${escapeHtml(menuId)}">⋮</button>
+          <div class="msg-menu-dropdown" id="${escapeHtml(menuId)}">
+            <button data-delete-match="${escapeHtml(m.match_id)}" data-delete-id="${escapeHtml(m.id)}" data-delete-mode="for_me" data-menu-id="${escapeHtml(menuId)}">🗑 Delete for Me</button>
+            ${canDeleteForEveryone ? `<button class="danger" data-delete-match="${escapeHtml(m.match_id)}" data-delete-id="${escapeHtml(m.id)}" data-delete-mode="for_everyone" data-menu-id="${escapeHtml(menuId)}">🗑 Delete for Everyone</button>` : ''}
           </div>` : '';
         const reportMsgHtml = !isMine && m.msg_type !== 'call_log'
-          ? `<button onclick="reportTarget('message','${m.id}','message')" style="width:auto; padding:3px 8px; font-size:0.72rem; background:transparent; color:var(--text-muted);">&#128681; Report</button>`
+          ? `<button data-report-message-id="${escapeHtml(m.id)}" style="width:auto; padding:3px 8px; font-size:0.72rem; background:transparent; color:var(--text-muted);">&#128681; Report</button>`
           : '';
 
         // ===== CALL LOG =====
@@ -2202,7 +2202,7 @@ async function loadChatRooms() {
           if (m.status === 'completed') {
               summaryHtml = `
                 <div style="margin-top: 8px;">
-                  <button onclick="pollCallSummary('${m.id}', this)" class="btn-sm" style="background:#eef2ff; color:var(--primary); padding: 4px 8px; font-size:0.8rem; border-radius:4px; border:1px solid #c7d2fe;">View AI Summary ✨</button>
+                  <button data-call-summary-id="${escapeHtml(m.id)}" class="btn-sm" style="background:#eef2ff; color:var(--primary); padding: 4px 8px; font-size:0.8rem; border-radius:4px; border:1px solid #c7d2fe;">View AI Summary ✨</button>
                   <div class="summary-container" style="display:none; margin-top: 8px; font-size:0.85rem; background: #f8fafc; padding: 8px; border-radius:6px; border:1px solid #e2e8f0; color:#334155;"></div>
                 </div>
               `;
@@ -2239,7 +2239,7 @@ async function loadChatRooms() {
               ${reportMsgHtml}
               <div class="voice-bubble ${cls}">
                 <div class="voice-player">
-                  <button class="voice-play-btn" onclick="toggleVoicePlay(this, '/api/audio/${m.filename}')">▶</button>
+                  <button class="voice-play-btn" data-audio-filename="${escapeHtml(m.filename)}">▶</button>
                   <div class="voice-waveform">${waveformBars}</div>
                   <span class="voice-duration">${formatDuration(m.duration || 0)}</span>
                 </div>
@@ -2247,7 +2247,7 @@ async function loadChatRooms() {
                   <div class="voice-transcript" id="vt-${escapeHtml(m.id)}">
                     ${m.translation_status === 'completed' && !isMine ? '🌐 ' : ''}${escapeHtml(transcript)}
                   </div>
-                  ${showToggle ? `<span class="voice-toggle" onclick="toggleTranscript('${m.id}', '${btoa(encodeURIComponent(transcript))}', '${btoa(encodeURIComponent(altTranscript))}')">View Original</span>` : ''}
+                  ${showToggle ? `<span class="voice-toggle" data-transcript-id="${escapeHtml(m.id)}" data-translated="${escapeHtml(btoa(encodeURIComponent(transcript)))}" data-original="${escapeHtml(btoa(encodeURIComponent(altTranscript)))}">View Original</span>` : ''}
                 ` : ''}
               </div>
               <div class="msg-time">${time}</div>
@@ -2311,6 +2311,40 @@ async function loadChatRooms() {
           </div>`;
       }).join('');
     }
+    c.querySelectorAll('[data-toggle-menu]').forEach(button => {
+      button.addEventListener('click', event => toggleMsgMenu(event, button.dataset.toggleMenu));
+    });
+    c.querySelectorAll('[data-delete-match]').forEach(button => {
+      button.addEventListener('click', () => deleteMessage(
+        button.dataset.deleteMatch,
+        button.dataset.deleteId,
+        button.dataset.deleteMode,
+        button.dataset.menuId
+      ));
+    });
+    c.querySelectorAll('[data-report-message-id]').forEach(button => {
+      button.addEventListener('click', () => reportTarget(
+        'message',
+        button.dataset.reportMessageId,
+        'message'
+      ));
+    });
+    c.querySelectorAll('[data-call-summary-id]').forEach(button => {
+      button.addEventListener('click', () => pollCallSummary(button.dataset.callSummaryId, button));
+    });
+    c.querySelectorAll('[data-audio-filename]').forEach(button => {
+      button.addEventListener('click', () => toggleVoicePlay(
+        button,
+        '/api/audio/' + encodeURIComponent(button.dataset.audioFilename)
+      ));
+    });
+    c.querySelectorAll('[data-transcript-id]').forEach(toggle => {
+      toggle.addEventListener('click', () => toggleTranscript(
+        toggle.dataset.transcriptId,
+        toggle.dataset.translated,
+        toggle.dataset.original
+      ));
+    });
     if (atBottom) c.scrollTop = c.scrollHeight;
   }
 

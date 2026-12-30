@@ -142,8 +142,8 @@ def groq_whisper_transcribe(audio_bytes: bytes, filename: str = 'audio.webm', de
         language_code = resp_data.get("language", default_lang)
         return original_text, language_code
         
-    except Exception as e:
-        print(f"Whisper transcription failed: {e}")
+    except Exception:
+        logger.exception("Whisper transcription failed")
         return "[Transcription unavailable]", default_lang
 
 
@@ -1726,8 +1726,8 @@ Rules:
             response = llm.invoke([HumanMessage(content=translate_prompt)])
             translated_text = sanitize_model_text(response.content, 4000)
             translation_status = "completed"
-        except Exception as e:
-            print(f"Translation failed: {e}")
+        except Exception:
+            logger.exception("Voice translation failed")
             translated_text = original_text
             translation_status = "failed"
     else:

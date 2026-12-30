@@ -203,8 +203,8 @@ def create_event(host_id: str, data: dict) -> dict:
         raise HTTPException(status_code=422, detail="Start time (starts_at) is required.")
     try:
         starts_at_dt = parse_iso_datetime(starts_at_raw)
-    except Exception as e:
-        raise HTTPException(status_code=422, detail=f"Invalid date/time format: {e}")
+    except Exception:
+        raise HTTPException(status_code=422, detail="Invalid date/time format.")
 
     now_utc = datetime.now(timezone.utc)
     if (starts_at_dt - now_utc).total_seconds() < 3600:
@@ -912,13 +912,13 @@ def join_event(event_id: str, user_id: str) -> Dict[str, Any]:
 
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception:
         try:
             conn.execute("ROLLBACK")
         except Exception:
             pass
-        logger.error(f"Error in join_event: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to join event: {str(e)}")
+        logger.exception("Error in join_event for event %s", event_id)
+        raise HTTPException(status_code=500, detail="Unable to join event.")
     finally:
         conn.close()
 
@@ -1039,13 +1039,13 @@ def leave_event(event_id: str, user_id: str) -> Dict[str, Any]:
 
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception:
         try:
             conn.execute("ROLLBACK")
         except Exception:
             pass
-        logger.error(f"Error in leave_event: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to leave event: {str(e)}")
+        logger.exception("Error in leave_event for event %s", event_id)
+        raise HTTPException(status_code=500, detail="Unable to leave event.")
     finally:
         conn.close()
 
@@ -1128,13 +1128,13 @@ def cancel_event(event_id: str, host_id: str, cancel_reason: str) -> Dict[str, A
 
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception:
         try:
             conn.execute("ROLLBACK")
         except Exception:
             pass
-        logger.error(f"Error in cancel_event: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to cancel event: {str(e)}")
+        logger.exception("Error in cancel_event for event %s", event_id)
+        raise HTTPException(status_code=500, detail="Unable to cancel event.")
     finally:
         conn.close()
 
@@ -1597,13 +1597,13 @@ def complete_event(event_id: str, host_id: str, attendee_ids_present: List[str])
 
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception:
         try:
             conn.execute("ROLLBACK")
         except Exception:
             pass
-        logger.error(f"Error completing event {event_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to complete event: {str(e)}")
+        logger.exception("Error completing event %s", event_id)
+        raise HTTPException(status_code=500, detail="Unable to complete event.")
     finally:
         conn.close()
 
