@@ -9,7 +9,7 @@ def sanitize_untrusted_text(value: object, max_length: int = 4000) -> str:
     if not isinstance(value, str):
         return ""
     cleaned = _CONTROL_CHARS.sub(" ", value)
-    return cleaned.strip()[:max_length]
+    return cleaned.replace("<", "‹").replace(">", "›").strip()[:max_length]
 
 
 def sanitize_model_text(value: object, max_length: int = 1000) -> str:

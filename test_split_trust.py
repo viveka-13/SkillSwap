@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_support  # noqa: F401
 
 from fastapi.testclient import TestClient
-from main import app
+from main import SECRET_KEY, app
 from agent.memory import run_query, fetch_query, delete_user_cascade
 from agent.trust import (
     PRIOR_MEAN,
@@ -27,8 +27,6 @@ from agent.trust import (
 )
 
 client = TestClient(app)
-SECRET_KEY = os.getenv("JWT_SECRET", "super-secret-hackathon-key")
-
 CREATED_USER_IDS = []
 CREATED_MATCH_IDS = []
 CREATED_EVENT_IDS = []
@@ -36,7 +34,7 @@ CREATED_EVENT_IDS = []
 
 def make_jwt(user_id: str) -> str:
     return jwt.encode(
-        {"sub": user_id, "exp": datetime.utcnow() + timedelta(days=1)},
+        {"sub": user_id, "jti": str(uuid.uuid4()), "exp": datetime.utcnow() + timedelta(minutes=30)},
         SECRET_KEY,
         algorithm="HS256",
     )

@@ -133,7 +133,10 @@ def send_event_notification(user_id: str, content: str, title: str = "SkillSwap 
 
 
 def get_user_profile(user_id: str) -> Optional[Dict[str, Any]]:
-    rows = fetch_query("SELECT id, name, email, city, lat, lon, trust_score, wallet_balance, fraud_flag FROM Users WHERE id = ?", (user_id,))
+    rows = fetch_query(
+        "SELECT id, name, city, lat, lon, trust_score, wallet_balance, fraud_flag FROM Users WHERE id = ?",
+        (user_id,),
+    )
     return rows[0] if rows else None
 
 
@@ -742,7 +745,7 @@ def get_event_detail(event_id: str, user_id: str) -> Dict[str, Any]:
     )
     my_rating = my_rating_row[0] if my_rating_row else None
 
-    return {
+    result = {
         "id": ev["id"],
         "title": ev["title"],
         "description": ev["description"],
@@ -753,8 +756,6 @@ def get_event_detail(event_id: str, user_id: str) -> Dict[str, Any]:
         "city": ev.get("city"),
         "venue_name": ev.get("venue_name"),
         "venue_address": venue_address,
-        "lat": ev.get("lat") if (is_host or my_status in ("confirmed", "attended")) else None,
-        "lon": ev.get("lon") if (is_host or my_status in ("confirmed", "attended")) else None,
         "starts_at": ev["starts_at"],
         "duration_minutes": ev.get("duration_minutes", 60),
         "capacity": ev["capacity"],
@@ -774,6 +775,10 @@ def get_event_detail(event_id: str, user_id: str) -> Dict[str, Any]:
         "is_host": is_host,
         "participants": participants_view
     }
+    if is_host or my_status in ("confirmed", "attended"):
+        result["lat"] = ev.get("lat")
+        result["lon"] = ev.get("lon")
+    return result
 
 
 def join_event(event_id: str, user_id: str) -> Dict[str, Any]:

@@ -324,6 +324,40 @@ def test_matchmaking_public_result_does_not_expose_coordinates():
     assert "distance" not in result
     assert result["distance_label"] == "Remote (online only)"
 
+def test_http_match_and_event_responses_hide_private_profile_fields(api, account):
+    viewer_id, _, _ = account(
+        name="Viewer",
+    )
+    partner_id, _, _ = account(name="Partner")
+    event_id = str(uuid.uuid4())
+    starts_at = (datetime.utcnow() + timedelta(days=4)).isoformat()
+    run_query(
+        """
+        INSERT INTO Events
+            (id,host_id,title,description,skill_name,mode,city,lat,lon,starts_at,capacity,status)
+        VALUES (?,?,'Privacy event','Testing event details','Python','in_person','Hyderabad',17.385,78.4867,?,5,'open')
+        """,
+        (event_id, partner_id, starts_at),
+    )
+    viewer_headers = headers_for(viewer_id)
+
+    match_response = api.post(
+        "/api/matches",
+        headers=viewer_headers,
+        json={"needed_skill": "No matching skill", "offered_skill": "No matching skill"},
+    )
+    assert match_response.status_code == 200
+    for candidate in match_response.json()["matches"]:
+        assert not {"email", "password_hash", "lat", "lon", "fraud_flag", "moderation_note"}.intersection(candidate)
+
+    events_response = api.get("/api/events", headers=viewer_headers)
+    assert events_response.status_code == 200
+    assert all("lat" not in event and "lon" not in event for event in events_response.json()["events"])
+    detail = api.get(f"/api/events/{event_id}", headers=viewer_headers)
+    assert detail.status_code == 200
+    assert "lat" not in detail.json() and "lon" not in detail.json()
+    assert not {"email", "password_hash", "fraud_flag", "moderation_note"}.intersection(detail.json()["host"])
+
 
 def test_prompt_injection_is_delimited_and_model_output_is_bounded(monkeypatch):
     from agent import workflow

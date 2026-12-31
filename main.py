@@ -1243,36 +1243,37 @@ def _clean_stored_match_reasoning(row: dict, viewer_id: str) -> dict:
     """
     reason = row.get("ai_reasoning") or ""
     low = reason.lower()
-    if "user 1" not in low and "user 2" not in low and "fallback scoring" not in low:
-        return row
+    if "user 1" in low or "user 2" in low or "fallback scoring" in low:
+        partner_id = row["user2_id"] if row.get("user1_id") == viewer_id else row.get("user1_id")
+        partner_name = (
+            row.get("acceptor_name") or row.get("user2_name")
+            if row.get("user1_id") == viewer_id
+            else (row.get("requester_name") or row.get("user1_name"))
+        ) or "your partner"
+        partner_first = partner_name.strip().split()[0]
 
-    partner_id = row["user2_id"] if row.get("user1_id") == viewer_id else row.get("user1_id")
-    partner_name = (
-        row.get("acceptor_name") or row.get("user2_name")
-        if row.get("user1_id") == viewer_id
-        else (row.get("requester_name") or row.get("user1_name"))
-    ) or "your partner"
-    partner_first = partner_name.strip().split()[0]
+        my_off = [r["skill_name"] for r in fetch_query("SELECT skill_name FROM Skills WHERE user_id = ? AND type = 'offered'", (viewer_id,))]
+        my_need = [r["skill_name"] for r in fetch_query("SELECT skill_name FROM Skills WHERE user_id = ? AND type = 'needed'", (viewer_id,))]
+        th_off = [r["skill_name"] for r in fetch_query("SELECT skill_name FROM Skills WHERE user_id = ? AND type = 'offered'", (partner_id,))]
+        th_need = [r["skill_name"] for r in fetch_query("SELECT skill_name FROM Skills WHERE user_id = ? AND type = 'needed'", (partner_id,))]
 
-    my_off = [r["skill_name"] for r in fetch_query("SELECT skill_name FROM Skills WHERE user_id = ? AND type = 'offered'", (viewer_id,))]
-    my_need = [r["skill_name"] for r in fetch_query("SELECT skill_name FROM Skills WHERE user_id = ? AND type = 'needed'", (viewer_id,))]
-    th_off = [r["skill_name"] for r in fetch_query("SELECT skill_name FROM Skills WHERE user_id = ? AND type = 'offered'", (partner_id,))]
-    th_need = [r["skill_name"] for r in fetch_query("SELECT skill_name FROM Skills WHERE user_id = ? AND type = 'needed'", (partner_id,))]
+        offered_to_them = [s for s in my_off if any(s.lower() in n.lower() or n.lower() in s.lower() for n in th_need)] or my_off[:1]
+        they_teach_you = [s for s in th_off if any(s.lower() in n.lower() or n.lower() in s.lower() for n in my_need)] or th_off[:1]
 
-    offered_to_them = [s for s in my_off if any(s.lower() in n.lower() or n.lower() in s.lower() for n in th_need)] or my_off[:1]
-    they_teach_you = [s for s in th_off if any(s.lower() in n.lower() or n.lower() in s.lower() for n in my_need)] or th_off[:1]
+        dist_km = None
+        u_rows = fetch_query("SELECT id, lat, lon FROM Users WHERE id IN (?, ?)", (viewer_id, partner_id))
+        if len(u_rows) == 2:
+            u_map = {r["id"]: r for r in u_rows}
+            v_u, p_u = u_map.get(viewer_id), u_map.get(partner_id)
+            if v_u and p_u and v_u.get("lat") is not None and v_u.get("lon") is not None and p_u.get("lat") is not None and p_u.get("lon") is not None:
+                from agent.tools import haversine
+                dist_km = haversine(v_u["lat"], v_u["lon"], p_u["lat"], p_u["lon"])
 
-    dist_km = None
-    u_rows = fetch_query("SELECT id, lat, lon FROM Users WHERE id IN (?, ?)", (viewer_id, partner_id))
-    if len(u_rows) == 2:
-        u_map = {r["id"]: r for r in u_rows}
-        v_u, p_u = u_map.get(viewer_id), u_map.get(partner_id)
-        if v_u and p_u and v_u.get("lat") is not None and v_u.get("lon") is not None and p_u.get("lat") is not None and p_u.get("lon") is not None:
-            from agent.tools import haversine
-            dist_km = haversine(v_u["lat"], v_u["lon"], p_u["lat"], p_u["lon"])
-
-    from agent.workflow import build_deterministic_reasoning
-    row["ai_reasoning"] = build_deterministic_reasoning(offered_to_them, they_teach_you, dist_km, partner_first)
+        from agent.workflow import build_deterministic_reasoning
+        row["ai_reasoning"] = build_deterministic_reasoning(offered_to_them, they_teach_you, dist_km, partner_first)
+    else:
+        from agent.distance import sanitize_distance_reasoning
+        row["ai_reasoning"] = sanitize_distance_reasoning(reason)
     return row
 
 

@@ -6,7 +6,7 @@ from typing import TypedDict, List, Optional
 from langgraph.graph import StateGraph, END
 from langchain_core.messages import HumanMessage
 from langchain_groq import ChatGroq
-from agent.distance import REMOTE_DISTANCE_LABEL, format_distance
+from agent.distance import REMOTE_DISTANCE_LABEL, format_distance, sanitize_distance_reasoning
 from agent.location import is_valid_location
 from agent.llm_safety import sanitize_model_text, sanitize_untrusted_text
 from agent.tools import match_skills, calculate_distance, check_wallet
@@ -258,7 +258,9 @@ def compatibility_scoring(state: MatchState) -> MatchState:
                     if m_num:
                         score = max(0, min(100, int(m_num.group())))
                 elif line.startswith("Reason:"):
-                    parsed = _sanitize_reasoning(line.split(":", 1)[1].strip(), partner_first_name)
+                    parsed = sanitize_distance_reasoning(
+                        _sanitize_reasoning(line.split(":", 1)[1].strip(), partner_first_name)
+                    )
                     if parsed:
                         reason = parsed
             
@@ -287,6 +289,10 @@ def finalize_recommendations(state: MatchState) -> MatchState:
         public_candidate.pop("fraud_flag", None)
         public_candidate.pop("fraud_flag_reason", None)
         public_candidate.pop("fraud_flagged_at", None)
+        if isinstance(public_candidate.get("ai_reasoning"), str):
+            public_candidate["ai_reasoning"] = sanitize_distance_reasoning(
+                public_candidate["ai_reasoning"]
+            )
         public_candidate["distance_label"] = (
             format_distance(distance) if distance is not None else "Distance unknown"
         )
