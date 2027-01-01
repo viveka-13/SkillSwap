@@ -286,6 +286,11 @@ async def websocket_endpoint(websocket: WebSocket, user_id: str):
     try:
         while True:
             data = await websocket.receive_text()
+            if payload.get("exp", 0) <= time.time() or fetch_query(
+                "SELECT 1 FROM RevokedTokens WHERE jti = ?", (jti,)
+            ):
+                await websocket.close(code=1008)
+                break
             try:
                 msg = json.loads(data)
                 match_id = msg.get("match_id")
@@ -1482,6 +1487,27 @@ class CallLogRequest(BaseModel):
 
 @app.post("/api/calls/log")
 async def log_call(req: CallLogRequest, user_id: str = Depends(get_current_user_id)):
+    from agent.safety import ensure_not_suspended, ensure_pair_not_blocked
+
+    ensure_not_suspended(user_id)
+    if req.call_type not in {"audio", "video"} or req.status not in {"completed", "missed", "rejected"}:
+        raise HTTPException(status_code=422, detail="Invalid call type or status.")
+    if req.duration < 0 or req.duration > 24 * 60 * 60:
+        raise HTTPException(status_code=422, detail="Invalid call duration.")
+    match = fetch_query(
+        "SELECT user1_id, user2_id, status FROM Matches WHERE id = ? AND (user1_id = ? OR user2_id = ?)",
+        (req.match_id, user_id, user_id),
+    )
+    if not match or match[0]["status"] not in {"accepted", "in_progress", "completed"}:
+        raise HTTPException(status_code=403, detail="Not part of an active call match.")
+    expected_receiver = (
+        match[0]["user2_id"] if match[0]["user1_id"] == user_id else match[0]["user1_id"]
+    )
+    if req.receiver_id != expected_receiver:
+        raise HTTPException(status_code=403, detail="Call recipient does not match this connection.")
+    ensure_pair_not_blocked(user_id, expected_receiver)
+    if fetch_query("SELECT id FROM Calls WHERE id = ?", (req.call_id,)):
+        raise HTTPException(status_code=409, detail="Call has already been logged.")
     run_query(
         "INSERT INTO Calls (id, match_id, caller_id, receiver_id, call_type, status, duration) VALUES (?, ?, ?, ?, ?, ?, ?)",
         (req.call_id, req.match_id, user_id, req.receiver_id, req.call_type, req.status, req.duration)
@@ -1819,6 +1845,9 @@ async def download_file(filename: str, user_id: str = Depends(get_current_user_i
     return FileResponse(
         file_path,
         filename=filename,
+        content_disposition_type=(
+            "inline" if filename_match.group(2) in {"jpg", "jpeg", "png", "gif"} else "attachment"
+        ),
         headers={"X-Content-Type-Options": "nosniff"},
     )
 
@@ -1925,14 +1954,31 @@ Return ONLY the raw JSON string, nothing else. Do not use markdown code blocks.
 
 @app.post("/api/calls/{call_id}/recording")
 async def upload_call_recording(call_id: str, file: UploadFile = File(...), user_id: str = Depends(get_current_user_id)):
-    # Note: We do not check if the call exists yet, because the receiver might upload 
-    # the recording before the initiator successfully logs the call via /api/calls/log.
-    
-    from agent.safety import ensure_not_suspended
+    from agent.safety import ensure_not_suspended, ensure_pair_not_blocked
 
     check_rate_limit(f"upload:{user_id}", UPLOAD_USER_LIMIT, UPLOAD_USER_WINDOW_SECONDS)
     check_rate_limit(f"llm:{user_id}", LLM_USER_LIMIT, LLM_USER_WINDOW_SECONDS)
     ensure_not_suspended(user_id)
+    calls = fetch_query(
+        "SELECT match_id, caller_id, receiver_id FROM Calls WHERE id = ?",
+        (call_id,),
+    )
+    if not calls or user_id not in (calls[0]["caller_id"], calls[0]["receiver_id"]):
+        raise HTTPException(status_code=403, detail="Not authorized to upload this call recording.")
+    match = fetch_query(
+        "SELECT user1_id, user2_id, status FROM Matches WHERE id = ?",
+        (calls[0]["match_id"],),
+    )
+    if (
+        not match
+        or user_id not in (match[0]["user1_id"], match[0]["user2_id"])
+        or match[0]["status"] not in {"accepted", "in_progress", "completed"}
+    ):
+        raise HTTPException(status_code=403, detail="Not authorized to upload this call recording.")
+    partner_id = calls[0]["receiver_id"] if calls[0]["caller_id"] == user_id else calls[0]["caller_id"]
+    if partner_id != (match[0]["user2_id"] if match[0]["user1_id"] == user_id else match[0]["user1_id"]):
+        raise HTTPException(status_code=403, detail="Not authorized to upload this call recording.")
+    ensure_pair_not_blocked(user_id, partner_id)
     audio_bytes = await file.read(25 * 1024 * 1024 + 1)
     if len(audio_bytes) > 25 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Audio file too large. Max 25 MB.")

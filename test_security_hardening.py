@@ -263,6 +263,50 @@ def test_upload_allowlist_magic_bytes_and_path_validation(api, account):
     )
     assert invalid_voice.status_code == 415
 
+def test_call_recordings_require_match_participation_and_call_log(api, account):
+    caller_id, _, _ = account()
+    receiver_id, _, _ = account()
+    stranger_id, _, _ = account()
+    match_id = str(uuid.uuid4())
+    run_query(
+        "INSERT INTO Matches (id,user1_id,user2_id,status) VALUES (?,?,?,'in_progress')",
+        (match_id, caller_id, receiver_id),
+    )
+    call_id = str(uuid.uuid4())
+    log = api.post(
+        "/api/calls/log",
+        headers=headers_for(caller_id),
+        json={
+            "call_id": call_id,
+            "match_id": match_id,
+            "receiver_id": receiver_id,
+            "call_type": "audio",
+            "status": "completed",
+            "duration": 12,
+        },
+    )
+    assert log.status_code == 200
+    valid_audio = b"\x1a\x45\xdf\xa3" + b"\x00" * 20
+    unauthorized = api.post(
+        f"/api/calls/{call_id}/recording",
+        headers=headers_for(stranger_id),
+        files={"file": ("sample.webm", valid_audio)},
+    )
+    assert unauthorized.status_code == 403
+    invalid_receiver = api.post(
+        "/api/calls/log",
+        headers=headers_for(caller_id),
+        json={
+            "call_id": str(uuid.uuid4()),
+            "match_id": match_id,
+            "receiver_id": stranger_id,
+            "call_type": "audio",
+            "status": "completed",
+            "duration": 12,
+        },
+    )
+    assert invalid_receiver.status_code == 403
+
 
 def test_headers_cors_and_request_body_limit(api):
     response = api.get("/")
@@ -283,6 +327,21 @@ def test_headers_cors_and_request_body_limit(api):
         content=b"{}",
     )
     assert oversized.status_code == 413
+
+def test_unexpected_api_errors_return_generic_request_id(api, account, monkeypatch):
+    user_id, _, _ = account()
+    import main as main_module
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("sensitive database failure detail")
+
+    monkeypatch.setattr(main_module, "fetch_query", explode)
+    response = TestClient(app, raise_server_exceptions=False).get(
+        "/api/dashboard", headers=headers_for(user_id)
+    )
+    assert response.status_code == 500
+    assert "sensitive database failure detail" not in response.text
+    assert response.json()["request_id"]
 
 
 def test_normal_user_cannot_access_any_admin_route(api, account):

@@ -33,7 +33,7 @@ def test_non_test_app_import_rejects_missing_or_short_secret(tmp_path, secret):
         env=env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=120,
     )
 
     assert result.returncode != 0

@@ -773,11 +773,10 @@ def get_event_detail(event_id: str, user_id: str) -> Dict[str, Any]:
         "my_waitlist_position": waitlist_position,
         "my_rating": my_rating,
         "is_host": is_host,
-        "participants": participants_view
+        "participants": participants_view,
+        "lat": ev.get("lat") if (is_host or my_status in ("confirmed", "attended")) else None,
+        "lon": ev.get("lon") if (is_host or my_status in ("confirmed", "attended")) else None,
     }
-    if is_host or my_status in ("confirmed", "attended"):
-        result["lat"] = ev.get("lat")
-        result["lon"] = ev.get("lon")
     return result
 
 
