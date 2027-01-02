@@ -2405,6 +2405,7 @@ class RateEventRequest(BaseModel):
 
 @app.post("/api/events", status_code=201)
 async def api_create_event(req: CreateEventRequest, user_id: str = Depends(get_current_user_id)):
+    check_rate_limit(f"llm:{user_id}", LLM_USER_LIMIT, LLM_USER_WINDOW_SECONDS)
     if (req.lat is not None or req.lon is not None) and not is_valid_location(req.lat, req.lon):
         raise HTTPException(status_code=422, detail=INVALID_LOCATION_MESSAGE)
     from agent.events import create_event

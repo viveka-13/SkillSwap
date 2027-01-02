@@ -281,8 +281,8 @@ def test_event_detail_hides_exact_coordinates_and_learning_path_requires_match_m
 
     public_detail = api.get(f"/api/events/{event_id}", headers=auth(viewer))
     assert public_detail.status_code == 200
-    assert public_detail.json()["lat"] is None
-    assert public_detail.json()["lon"] is None
+    assert "lat" not in public_detail.json()
+    assert "lon" not in public_detail.json()
     host_detail = api.get(f"/api/events/{event_id}", headers=auth(host))
     assert host_detail.status_code == 200
     assert host_detail.json()["lat"] == 17.385

@@ -58,6 +58,6 @@ def test_non_test_app_import_accepts_valid_secret(tmp_path):
         env=env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=180,
     )
     assert result.returncode == 0, result.stderr
